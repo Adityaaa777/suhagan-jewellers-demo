@@ -399,13 +399,12 @@
             '<button type="button" class="btn" data-go="#/goods-received/new?creditor=' + c.id + '" ' + (!c.isActive ? 'disabled' : '') + '>' + icon('packagePlus', 15) + ' Receive goods</button>' +
             '<button type="button" class="btn gold" data-go="#/rate-cutting?creditor=' + c.id + '" ' + (!c.isActive ? 'disabled' : '') + '>' + icon('scissors', 15) + ' Rate cutting</button>',
         }) +
-        '<div class="grid g4 mb">' +
-          UI.kpiHtml({ accent: 'received', label: 'Total received value', value: esc(C.formatINR(c.totalReceivedValuePaise)), sub: c.entryCount + ' active entries', valueClass: 'c-received' }) +
-          UI.kpiHtml({ accent: 'paid', label: 'Total payments', value: esc(C.formatINR(c.totalPaidPaise)), valueClass: 'c-paid', sub: 'Monetary settlements' }) +
+        '<div class="grid g3 mb">' +
           UI.kpiHtml({ accent: 'gold', label: 'Gold outstanding (fine)', value: esc(C.formatGrams(c.gold.outstandingMg)), sub: esc(C.formatINR(c.gold.bookValuePaise)) + ' at receipt rates' + (c.gold.unvaluedMg ? ' · ' + esc(C.formatGrams(c.gold.unvaluedMg)) + ' unvalued' : '') }) +
           UI.kpiHtml({ accent: 'silver', label: 'Silver outstanding (fine)', value: esc(C.formatGrams(c.silver.outstandingMg)), sub: esc(C.formatINR(c.silver.bookValuePaise)) + ' at receipt rates' + (c.silver.unvaluedMg ? ' · ' + esc(C.formatGrams(c.silver.unvaluedMg)) + ' unvalued' : '') }) +
+          UI.kpiHtml({ accent: 'outstanding', label: 'Outstanding payable (book value)', value: esc(C.formatINR(book)), valueClass: 'c-outstanding', sub: 'Valued at receipt rates' }) +
         '</div>' +
-        '<div class="card mb" style="padding:12px 18px"><div class="row wrap" style="justify-content:space-between"><span class="muted">Outstanding payable (book value)</span><span class="big-figure c-outstanding">' + esc(C.formatINR(book)) + '</span></div></div>' +
+        '<div class="card mb" style="padding:12px 18px"><div class="row wrap" style="justify-content:space-between"><span class="muted">Total received value (' + c.entryCount + ' active ' + (c.entryCount === 1 ? 'entry' : 'entries') + ')</span><span class="big-figure c-received" style="font-size:20px">' + esc(C.formatINR(c.totalReceivedValuePaise)) + '</span></div></div>' +
         '<div class="tabs">' +
           '<button type="button" class="tab ' + (tab === 'ledger' ? 'on' : '') + '" data-cd-tab="ledger">Transaction history</button>' +
           '<button type="button" class="tab ' + (tab === 'entries' ? 'on' : '') + '" data-cd-tab="entries">Goods received (' + goodsRows.length + ')</button>' +
