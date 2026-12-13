@@ -719,7 +719,7 @@
                 '<span class="error-text" data-err="kacchaWeight" style="display:none"></span>' +
               '</div>' +
               '<div class="field">' +
-                '<label>Purity (tested)<span class="req">*</span></label>' +
+                '<label>Tunch<span class="req">*</span></label>' +
                 '<div class="input-wrap suffix"><input class="input num" inputmode="decimal" autocomplete="off" name="purity" placeholder="e.g. 91.67" /><span class="input-affix">%</span></div>' +
                 '<span class="hint" data-purity-hint>Used for the calculation</span>' +
                 '<span class="error-text" data-err="purity" style="display:none"></span>' +

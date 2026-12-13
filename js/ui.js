@@ -595,7 +595,7 @@
         '</dl></div>' +
         '<div class="summary">' +
           summaryRowHtml('Kaccha weight', esc(C.formatGrams(gr.kacchaMg))) +
-          summaryRowHtml('Purity (tested)', esc(C.formatPurity(gr.purityE4))) +
+          summaryRowHtml('Tunch', esc(C.formatPurity(gr.purityE4))) +
           summaryRowHtml('Fine weight', esc(C.formatGrams(gr.fineMg)), { vClass: 'c-received' }) +
           summaryRowHtml('Rate at receipt', gr.ratePaise ? esc(C.formatRate(gr.ratePaise)) : 'Not recorded') +
           summaryRowHtml('Goods value', gr.valuePaise !== null ? esc(C.formatINR(gr.valuePaise)) : '—') +
