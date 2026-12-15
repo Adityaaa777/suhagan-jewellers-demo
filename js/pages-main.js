@@ -72,10 +72,13 @@
         return {
           goldMg: t.goldMg + f.gold.outstandingMg,
           silverMg: t.silverMg + f.silver.outstandingMg,
+          goldKacchaMg: t.goldKacchaMg + (f.gold.pendingKacchaMg || 0),
+          silverKacchaMg: t.silverKacchaMg + (f.silver.pendingKacchaMg || 0),
+          depositPaise: t.depositPaise + (f.depositBalancePaise || 0),
           goldFirms: t.goldFirms + (f.gold.outstandingMg > 0 ? 1 : 0),
           silverFirms: t.silverFirms + (f.silver.outstandingMg > 0 ? 1 : 0),
         };
-      }, { goldMg: 0, silverMg: 0, goldFirms: 0, silverFirms: 0 });
+      }, { goldMg: 0, silverMg: 0, goldKacchaMg: 0, silverKacchaMg: 0, depositPaise: 0, goldFirms: 0, silverFirms: 0 });
 
       var paidTotal = (state.paidFirm ? firms.filter(function (f) { return f.id === state.paidFirm; }) : firms)
         .reduce(function (s, f) { return s + f.totalPaidPaise; }, 0);
@@ -106,21 +109,27 @@
                 accent: 'gold',
                 label: '<span class="dot" style="background:' + CHART_COLORS.gold + '"></span> Total payable gold · fine',
                 value: esc(C.formatGrams(payable.goldMg)),
-                sub: esc(state.payableFirm ? payableName : payable.goldFirms + ' firm' + (payable.goldFirms === 1 ? '' : 's')),
+                sub: esc(state.payableFirm ? payableName : payable.goldFirms + ' firm' + (payable.goldFirms === 1 ? '' : 's')) +
+                  (payable.goldKacchaMg > 0 ? '<div class="kaccha-line">+ ' + esc(C.formatGrams(payable.goldKacchaMg)) + ' kaccha · tunch pending</div>' : ''),
               }) +
               UI.kpiHtml({
                 accent: 'silver',
                 label: '<span class="dot" style="background:' + CHART_COLORS.silver + '"></span> Total payable silver · fine',
                 value: esc(C.formatGrams(payable.silverMg)),
-                sub: esc(state.payableFirm ? payableName : payable.silverFirms + ' firm' + (payable.silverFirms === 1 ? '' : 's')),
+                sub: esc(state.payableFirm ? payableName : payable.silverFirms + ' firm' + (payable.silverFirms === 1 ? '' : 's')) +
+                  (payable.silverKacchaMg > 0 ? '<div class="kaccha-line">+ ' + esc(C.formatGrams(payable.silverKacchaMg)) + ' kaccha · tunch pending</div>' : ''),
               }) +
             '</div>' +
+            (payable.depositPaise > 0
+              ? '<div class="row wrap mt" style="justify-content:space-between;padding:0 4px"><span class="muted">Cash deposit given · rate not cut yet</span>' +
+                '<strong class="c-paid tnum" style="font-size:18px">' + esc(C.formatINR(payable.depositPaise)) + '</strong></div>'
+              : '') +
           '</div>' +
         '</section>' +
 
         '<section class="card mb">' +
           '<div class="card-head">' +
-            '<div><h3>Total amount paid till date</h3><div class="sub">Monetary payments · ' + esc(paidName) + '</div></div>' +
+            '<div><h3>Total amount paid till date</h3><div class="sub">Money paid, including cash deposits · ' + esc(paidName) + '</div></div>' +
             '<div class="row"><div class="field"><label>Firm</label><select class="select" data-dash-paid-firm style="min-width:220px">' + firmOptionsHtml(state.paidFirm) + '</select></div></div>' +
           '</div>' +
           '<div class="card-body">' +
@@ -290,7 +299,7 @@
 
     function getRows() {
       return S.creditorsWithBalances().filter(function (c) {
-        return (!city || c.city === city) && (!onlyOutstanding || c.gold.outstandingMg > 0 || c.silver.outstandingMg > 0);
+        return (!city || c.city === city) && (!onlyOutstanding || c.gold.outstandingMg > 0 || c.silver.outstandingMg > 0 || c.gold.pendingKacchaMg > 0 || c.silver.pendingKacchaMg > 0);
       });
     }
 
@@ -349,8 +358,8 @@
         { key: 'city', header: 'City', render: function (c) { return esc(c.city); }, sort: function (c) { return c.city; } },
         { key: 'received', header: 'Received value', num: true, render: function (c) { return '<span class="c-received">' + esc(C.formatINR(c.totalReceivedValuePaise)) + '</span>'; }, sort: function (c) { return c.totalReceivedValuePaise; } },
         { key: 'paid', header: 'Paid', num: true, render: function (c) { return '<span class="c-paid">' + esc(C.formatINR(c.totalPaidPaise)) + '</span>'; }, sort: function (c) { return c.totalPaidPaise; } },
-        { key: 'gold', header: 'Gold due (fine)', num: true, render: function (c) { return c.gold.outstandingMg ? esc(C.formatGrams(c.gold.outstandingMg)) : '<span class="muted">—</span>'; }, sort: function (c) { return c.gold.outstandingMg; } },
-        { key: 'silver', header: 'Silver due (fine)', num: true, render: function (c) { return c.silver.outstandingMg ? esc(C.formatGrams(c.silver.outstandingMg)) : '<span class="muted">—</span>'; }, sort: function (c) { return c.silver.outstandingMg; } },
+        { key: 'gold', header: 'Gold due (fine)', num: true, render: function (c) { return dueHtml(c.gold); }, sort: function (c) { return c.gold.outstandingMg; } },
+        { key: 'silver', header: 'Silver due (fine)', num: true, render: function (c) { return dueHtml(c.silver); }, sort: function (c) { return c.silver.outstandingMg; } },
         {
           key: 'book', header: 'Outstanding (book)', num: true,
           sort: function (c) { return c.gold.bookValuePaise + c.silver.bookValuePaise; },
@@ -373,6 +382,35 @@
     });
   }
 
+  /** Fine due, with tunch-pending kaccha underneath when there is any. */
+  function dueHtml(b) {
+    if (!b.outstandingMg && !b.pendingKacchaMg) return '<span class="muted">—</span>';
+    return '<div>' + (b.outstandingMg ? esc(C.formatGrams(b.outstandingMg)) : '<span class="muted">—</span>') +
+      (b.pendingKacchaMg > 0 ? '<div class="small" style="color:#9a6500">+ ' + esc(C.formatGrams(b.pendingKacchaMg)) + ' kaccha</div>' : '') + '</div>';
+  }
+
+  /** Firm page "Payable" box: fine, kaccha (tunch pending) and cash deposit – few lines, big numbers. */
+  function payableBoxHtml(c) {
+    var rows = '';
+    ['gold', 'silver'].forEach(function (m) {
+      var b = c[m];
+      if (m === 'silver' && !b.outstandingMg && !b.pendingKacchaMg) return;
+      var dot = '<span class="dot" style="background:' + (m === 'gold' ? '#b08d3c' : '#8a949f') + '"></span>';
+      rows += '<div class="payable-row"><span class="payable-k">' + dot + ' Fine ' + m + '</span>' +
+        '<span class="payable-v c-outstanding">' + esc(C.formatGrams(b.outstandingMg)) +
+        (b.bookValuePaise > 0 ? '<span class="small muted">' + esc(C.formatINR(b.bookValuePaise)) + ' at receipt rates</span>' : '') + '</span></div>';
+      if (b.pendingKacchaMg > 0) {
+        rows += '<div class="payable-row"><span class="payable-k">' + dot + ' Kaccha ' + m +
+          ' <span class="badge pending">tunch pending · ' + b.pendingCount + ' ' + (b.pendingCount === 1 ? 'entry' : 'entries') + '</span></span>' +
+          '<span class="payable-v">' + esc(C.formatGrams(b.pendingKacchaMg)) + '</span></div>';
+      }
+    });
+    rows += '<div class="payable-row"><span class="payable-k">Cash deposit <span class="small muted">paid, rate not cut yet</span></span>' +
+      '<span class="payable-v c-paid">' + esc(C.formatINR(c.depositBalancePaise || 0)) + '</span></div>';
+    return '<section class="card mb"><div class="card-head"><div><h3>Payable</h3><div class="sub">What you owe this firm today</div></div></div>' +
+      '<div class="payable-list">' + rows + '</div></section>';
+  }
+
   /* ==================== CREDITOR DETAIL ==================== */
   function renderCreditorDetail(root, ctx, id) {
     var tab = 'ledger';
@@ -386,7 +424,6 @@
       }
       var ledgerData = S.getLedger({ creditorId: id });
       var goodsRows = S.listGR({ creditorId: id });
-      var book = c.gold.bookValuePaise + c.silver.bookValuePaise;
 
       root.innerHTML =
         UI.pageHeaderHtml({
@@ -397,14 +434,14 @@
             '<button type="button" class="btn" data-cd-edit>' + icon('pencil', 15) + ' Edit</button>' +
             '<button type="button" class="btn" data-go="#/ledger?creditor=' + c.id + '">' + icon('bookOpen', 15) + ' Full ledger</button>' +
             '<button type="button" class="btn" data-go="#/goods-received/new?creditor=' + c.id + '" ' + (!c.isActive ? 'disabled' : '') + '>' + icon('packagePlus', 15) + ' Receive goods</button>' +
+            '<button type="button" class="btn" data-go="#/rate-cutting?creditor=' + c.id + '&deposit=1" ' + (!c.isActive ? 'disabled' : '') + '>' + icon('plus', 15) + ' Give cash</button>' +
             '<button type="button" class="btn gold" data-go="#/rate-cutting?creditor=' + c.id + '" ' + (!c.isActive ? 'disabled' : '') + '>' + icon('scissors', 15) + ' Rate cutting</button>',
         }) +
-        '<div class="grid g3 mb">' +
-          UI.kpiHtml({ accent: 'gold', label: 'Gold outstanding (fine)', value: esc(C.formatGrams(c.gold.outstandingMg)), sub: esc(C.formatINR(c.gold.bookValuePaise)) + ' at receipt rates' + (c.gold.unvaluedMg ? ' · ' + esc(C.formatGrams(c.gold.unvaluedMg)) + ' unvalued' : '') }) +
-          UI.kpiHtml({ accent: 'silver', label: 'Silver outstanding (fine)', value: esc(C.formatGrams(c.silver.outstandingMg)), sub: esc(C.formatINR(c.silver.bookValuePaise)) + ' at receipt rates' + (c.silver.unvaluedMg ? ' · ' + esc(C.formatGrams(c.silver.unvaluedMg)) + ' unvalued' : '') }) +
-          UI.kpiHtml({ accent: 'outstanding', label: 'Outstanding payable (book value)', value: esc(C.formatINR(book)), valueClass: 'c-outstanding', sub: 'Valued at receipt rates' }) +
+        payableBoxHtml(c) +
+        '<div class="card mb" style="padding:12px 18px">' +
+          '<div class="row wrap" style="justify-content:space-between"><span class="muted">Total received value (' + c.entryCount + ' active ' + (c.entryCount === 1 ? 'entry' : 'entries') + ')</span><span class="big-figure c-received" style="font-size:20px">' + esc(C.formatINR(c.totalReceivedValuePaise)) + '</span></div>' +
+          '<div class="row wrap" style="justify-content:space-between;margin-top:6px"><span class="muted">Total amount paid till date (incl. cash deposits)</span><span class="big-figure c-paid" style="font-size:20px">' + esc(C.formatINR(c.totalPaidPaise)) + '</span></div>' +
         '</div>' +
-        '<div class="card mb" style="padding:12px 18px"><div class="row wrap" style="justify-content:space-between"><span class="muted">Total received value (' + c.entryCount + ' active ' + (c.entryCount === 1 ? 'entry' : 'entries') + ')</span><span class="big-figure c-received" style="font-size:20px">' + esc(C.formatINR(c.totalReceivedValuePaise)) + '</span></div></div>' +
         '<div class="tabs">' +
           '<button type="button" class="tab ' + (tab === 'ledger' ? 'on' : '') + '" data-cd-tab="ledger">Transaction history</button>' +
           '<button type="button" class="tab ' + (tab === 'entries' ? 'on' : '') + '" data-cd-tab="entries">Goods received (' + goodsRows.length + ')</button>' +
@@ -474,10 +511,16 @@
       },
       { key: 'kaccha', header: 'Kaccha', num: true, render: function (r) { return esc(C.formatGrams(r.kacchaMg)); }, sort: function (r) { return r.kacchaMg; } },
       {
-        key: 'purity', header: 'Purity', num: true, sort: function (r) { return r.purityE4; },
-        render: function (r) { return esc(C.formatPurity(r.purityE4)) + (r.karat ? '<div class="small muted">' + esc(r.karat) + ' KT</div>' : ''); },
+        key: 'purity', header: 'Purity', num: true, sort: function (r) { return r.purityE4 !== null ? r.purityE4 : -1; },
+        render: function (r) {
+          return (r.purityE4 !== null ? esc(C.formatPurity(r.purityE4)) : '<span class="badge pending">Tunch pending</span>') +
+            (r.karat ? '<div class="small muted">' + esc(r.karat) + ' KT</div>' : '');
+        },
       },
-      { key: 'fine', header: 'Fine', num: true, render: function (r) { return '<strong class="c-received">' + esc(C.formatGrams(r.fineMg)) + '</strong>'; }, sort: function (r) { return r.fineMg; } },
+      {
+        key: 'fine', header: 'Fine', num: true, sort: function (r) { return r.fineMg !== null ? r.fineMg : -1; },
+        render: function (r) { return r.fineMg !== null ? '<strong class="c-received">' + esc(C.formatGrams(r.fineMg)) + '</strong>' : '<span class="muted">—</span>'; },
+      },
       { key: 'rate', header: 'Rate', num: true, render: function (r) { return r.ratePaise ? esc(C.formatRate(r.ratePaise)) : '<span class="muted">—</span>'; }, sort: function (r) { return r.ratePaise || 0; } },
       { key: 'value', header: 'Value', num: true, render: function (r) { return r.valuePaise !== null ? esc(C.formatINR(r.valuePaise)) : '<span class="muted">—</span>'; }, sort: function (r) { return r.valuePaise || 0; } },
       { key: 'settled', header: 'Settled', num: true, render: function (r) { return '<span class="c-paid">' + esc(C.formatGrams(r.settledMg)) + '</span>'; }, sort: function (r) { return r.settledMg; } },
@@ -485,6 +528,7 @@
         key: 'outstanding', header: 'Outstanding fine', num: true, sort: function (r) { return r.outstandingMg; },
         render: function (r) {
           if (r.status === 'VOID') return '<span class="muted">—</span>';
+          if (r.tunchPending) return '<div><strong class="c-outstanding">' + esc(C.formatGrams(r.kacchaMg)) + '</strong><div class="small muted">kaccha</div></div>';
           if (r.outstandingMg === 0) return '<span class="badge paid">Settled</span>';
           return '<div><strong class="c-outstanding">' + esc(C.formatGrams(r.outstandingMg)) + '</strong>' +
             '<div class="progress" style="margin-top:4px;width:90px;margin-left:auto"><span style="width:' + ((r.settledMg / r.fineMg) * 100) + '%"></span></div></div>';
@@ -513,7 +557,7 @@
           '<td colspan="' + (opts.hideCreditor ? 3 : 4) + '">Total (active entries' + (mixed ? ', mixed metals' : '') + ')</td>' +
           '<td class="num">' + (mixed ? '' : esc(C.formatGrams(sum(function (r) { return r.kacchaMg; })))) + '</td>' +
           '<td></td>' +
-          '<td class="num">' + (mixed ? '' : esc(C.formatGrams(sum(function (r) { return r.fineMg; })))) + '</td>' +
+          '<td class="num">' + (mixed ? '' : esc(C.formatGrams(sum(function (r) { return r.fineMg || 0; })))) + '</td>' +
           '<td></td>' +
           '<td class="num">' + esc(C.formatINR(sum(function (r) { return r.valuePaise || 0; }))) + '</td>' +
           '<td class="num">' + (mixed ? '' : esc(C.formatGrams(sum(function (r) { return r.settledMg; })))) + '</td>' +
@@ -538,7 +582,7 @@
         { header: 'Status', value: function (r) { return r.status; } },
         { header: 'Pieces', value: function (r) { return r.pieces; }, align: 'right' },
         { header: 'Kaccha (g)', value: function (r) { return E.g(r.kacchaMg); }, align: 'right' },
-        { header: 'Purity %', value: function (r) { return E.pct(r.purityE4); }, align: 'right' },
+        { header: 'Purity %', value: function (r) { return r.purityE4 !== null ? E.pct(r.purityE4) : 'Tunch pending'; }, align: 'right' },
         { header: 'Karat', value: function (r) { return r.karat; } },
         { header: 'Fine (g)', value: function (r) { return E.g(r.fineMg); }, align: 'right' },
         { header: 'Rate (₹/g)', value: function (r) { return E.rs(r.ratePaise); }, align: 'right' },
@@ -673,7 +717,7 @@
       UI.pageHeaderHtml({
         crumbs: '<a href="#/goods-received">Goods Received</a> / New entry',
         title: 'Record goods received',
-        subtitle: 'Enter the kaccha (raw) weight and the tested purity. Fine weight is calculated automatically.',
+        subtitle: 'Enter the kaccha (raw) weight and the tunch. Fine weight is calculated automatically. If the tunch is not known yet, leave it empty and add it later.',
       }) +
       '<form class="grid split" id="gr-new-form" novalidate>' +
         '<div class="card">' +
@@ -719,9 +763,9 @@
                 '<span class="error-text" data-err="kacchaWeight" style="display:none"></span>' +
               '</div>' +
               '<div class="field">' +
-                '<label>Tunch<span class="req">*</span></label>' +
+                '<label>Tunch</label>' +
                 '<div class="input-wrap suffix"><input class="input num" inputmode="decimal" autocomplete="off" name="purity" placeholder="e.g. 91.67" /><span class="input-affix">%</span></div>' +
-                '<span class="hint" data-purity-hint>Used for the calculation</span>' +
+                '<span class="hint" data-purity-hint>Not known yet? Leave empty – add it later</span>' +
                 '<span class="error-text" data-err="purity" style="display:none"></span>' +
               '</div>' +
               '<div class="field" data-karat-field>' +
@@ -738,6 +782,7 @@
               '</div>' +
             '</div>' +
             '<div class="mt" data-karat-warn style="display:none"></div>' +
+            '<div class="mt" data-pending-note style="display:none"></div>' +
           '</div>' +
 
           '<div class="form-section">' +
@@ -781,7 +826,9 @@
 
     function compute() {
       var kaccha = C.parseWeight(f.kacchaWeight, 'Kaccha weight');
-      var purity = C.parsePurity(f.purity, 'Purity');
+      // Tunch may be left empty when it is not known yet; it can be added to the entry later.
+      var pending = f.purity.trim() === '';
+      var purity = C.parsePurity(f.purity, 'Tunch');
       var rate = f.rate.trim() ? C.parseMoney(f.rate, 'Rate') : null;
       var fine = kaccha.ok && purity.ok ? C.fineFromKaccha(kaccha.value, purity.value, rounding) : null;
       var value = fine !== null && rate && rate.ok ? C.valueOf(fine, rate.value) : null;
@@ -791,12 +838,12 @@
       if (!f.txnAt) e.txnAt = 'Enter date and time';
       if (f.pieces && !/^\d+$/.test(f.pieces.trim())) e.pieces = 'Whole number';
       if (!kaccha.ok) e.kacchaWeight = kaccha.error;
-      if (!purity.ok) e.purity = purity.error;
+      if (!pending && !purity.ok) e.purity = purity.error;
       if (rate && !rate.ok) e.rate = rate.error;
       if (fine === 0) e.kacchaWeight = 'Fine weight rounds to zero';
       Object.assign(e, serverErrors);
 
-      return { kaccha: kaccha, purity: purity, rate: rate, fine: fine, value: value, errors: e };
+      return { kaccha: kaccha, purity: purity, pending: pending, rate: rate, fine: fine, value: value, errors: e };
     }
 
     function updateComputedUI() {
@@ -805,6 +852,15 @@
 
       form.querySelector('[data-karat-field]').style.display = f.metal === 'GOLD' ? '' : 'none';
       form.querySelector('[data-fine-out]').value = c.fine !== null ? (c.fine / 1000).toFixed(3) : '';
+      form.querySelector('[data-fine-out]').placeholder = c.pending ? 'Tunch pending' : 'Calculated';
+      var pNote = form.querySelector('[data-pending-note]');
+      if (c.pending && c.kaccha.ok) {
+        pNote.style.display = '';
+        pNote.innerHTML = UI.noticeHtml('info', 'Saving without tunch: ' + esc(C.formatGrams(c.kaccha.value)) +
+          ' will show as <strong>kaccha payable</strong>. Add the tunch to this entry later and it becomes fine weight. Rate cannot be cut on it until then.');
+      } else {
+        pNote.style.display = 'none';
+      }
       form.querySelector('[data-value-out]').value = c.value !== null ? C.formatINR(c.value) : '';
 
       var kHint = form.querySelector('[data-kaccha-hint]');
@@ -849,8 +905,8 @@
         UI.summaryRowHtml('Creditor', esc(creditor ? creditor.nickname : '—')) +
         UI.summaryRowHtml('Metal', UI.metalBadge(f.metal)) +
         UI.summaryRowHtml('Kaccha weight', c.kaccha.ok ? esc(C.formatGrams(c.kaccha.value)) : '—') +
-        UI.summaryRowHtml('× Purity', c.purity.ok ? esc(C.formatPurity(c.purity.value)) : '—') +
-        UI.summaryRowHtml('= Fine weight', c.fine !== null ? esc(C.formatGrams(c.fine)) : '—', { vClass: 'c-received', className: 'total' }) +
+        UI.summaryRowHtml('× Tunch', c.purity.ok ? esc(C.formatPurity(c.purity.value)) : c.pending ? 'Pending' : '—') +
+        UI.summaryRowHtml('= Fine weight', c.fine !== null ? esc(C.formatGrams(c.fine)) : c.pending ? 'After tunch' : '—', { vClass: 'c-received', className: 'total' }) +
         UI.summaryRowHtml('× Rate', c.rate && c.rate.ok ? esc(C.formatRate(c.rate.value)) : 'Not entered') +
         UI.summaryRowHtml('= Goods value', c.value !== null ? esc(C.formatINR(c.value)) : '—', { vClass: 'c-received' });
     }
@@ -895,7 +951,9 @@
           karat: f.metal === 'GOLD' ? f.karat : null,
           idempotencyKey: key,
         }));
-        UI.toast('success', gr.code + ' saved · ' + C.formatGrams(gr.fineMg) + ' fine ' + (gr.metal === 'GOLD' ? 'gold' : 'silver'));
+        UI.toast('success', gr.fineMg !== null
+          ? gr.code + ' saved · ' + C.formatGrams(gr.fineMg) + ' fine ' + (gr.metal === 'GOLD' ? 'gold' : 'silver')
+          : gr.code + ' saved · ' + C.formatGrams(gr.kacchaMg) + ' kaccha, tunch pending');
         dlg.close();
         if (another) {
           var prevCr = f.creditorId;
@@ -923,7 +981,7 @@
       touched = true;
       var c = compute();
       updateComputedUI();
-      if (Object.keys(c.errors).length || c.fine === null) return;
+      if (Object.keys(c.errors).length || (c.fine === null && !c.pending)) return;
       var creditor = creditors.find(function (x) { return String(x.id) === String(f.creditorId); });
 
       var body =
@@ -933,12 +991,14 @@
           UI.summaryRowHtml('Date & time', esc(C.fmtDateTime(f.txnAt))) +
           (f.pieces ? UI.summaryRowHtml('Pieces', esc(f.pieces)) : '') +
           UI.summaryRowHtml('Kaccha weight', esc(C.formatGrams(c.kaccha.value))) +
-          UI.summaryRowHtml('Purity', esc(C.formatPurity(c.purity.value) + (f.karat && f.metal === 'GOLD' ? ' (declared ' + f.karat + ' KT)' : ''))) +
-          UI.summaryRowHtml('Fine weight', esc(C.formatGrams(c.fine)), { className: 'total', vClass: 'c-received' }) +
+          (c.fine !== null
+            ? UI.summaryRowHtml('Tunch', esc(C.formatPurity(c.purity.value) + (f.karat && f.metal === 'GOLD' ? ' (declared ' + f.karat + ' KT)' : ''))) +
+              UI.summaryRowHtml('Fine weight', esc(C.formatGrams(c.fine)), { className: 'total', vClass: 'c-received' })
+            : UI.summaryRowHtml('Tunch', '<span class="badge pending">Pending – add later</span>', { className: 'total' })) +
           UI.summaryRowHtml('Rate', c.rate && c.rate.ok ? esc(C.formatRate(c.rate.value)) : 'Not recorded') +
           (c.value !== null ? UI.summaryRowHtml('Goods value', esc(C.formatINR(c.value))) : '') +
         '</div>' +
-        '<div class="mt">' + UI.noticeHtml('info', 'Once saved, weight, purity and rate cannot be edited. Mistakes are corrected by voiding the entry and recording it again.') + '</div>' +
+        '<div class="mt">' + UI.noticeHtml('info', 'Once saved, weight, tunch and rate cannot be edited' + (c.fine === null ? ' (the tunch can be added once, later)' : '') + '. Mistakes are corrected by voiding the entry and recording it again.') + '</div>' +
         '<div class="row mt" style="justify-content:flex-end"><button type="button" class="btn sm" data-save-another>Save & add another</button></div>';
 
       var dlg = UI.openConfirmDialog({

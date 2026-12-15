@@ -69,7 +69,7 @@
 
   function createEmptyState() {
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
       settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)),
       counters: {},
       nextIds: {
@@ -79,6 +79,7 @@
         settlement_allocations: 1,
         reversals: 1,
         audit_logs: 1,
+        cash_deposits: 1,
       },
       creditors: [],
       goods_received: [],
@@ -88,7 +89,19 @@
       settlement_allocations: [],
       reversals: [],
       audit_logs: [],
+      // money paid before the rate is cut (Dec 2026)
+      cash_deposits: [],
     };
+  }
+
+  /** Older saved sessions (schema 1) have no cash deposits: add the empty table. */
+  function upgradeState(st) {
+    if (!st) return st;
+    if (!Array.isArray(st.cash_deposits)) st.cash_deposits = [];
+    if (!st.nextIds) st.nextIds = {};
+    if (!st.nextIds.cash_deposits) st.nextIds.cash_deposits = 1;
+    st.schemaVersion = 2;
+    return st;
   }
 
   var memState = null;
@@ -97,7 +110,7 @@
     try {
       var raw = global.sessionStorage.getItem(STORAGE_KEY);
       if (raw) {
-        memState = JSON.parse(raw);
+        memState = upgradeState(JSON.parse(raw));
         return memState;
       }
     } catch (_e) {
@@ -363,7 +376,8 @@
   function mapGR(st, g) {
     var c = st.creditors.find(function (x) { return x.id === g.creditor_id; });
     var settledMg = settledMgForGR(st, g.id);
-    var outstanding = g.status === 'ACTIVE' ? g.fine_mg - settledMg : 0;
+    var pending = g.purity_e4 == null; // tunch not known yet
+    var outstanding = g.status === 'ACTIVE' && !pending ? g.fine_mg - settledMg : 0;
     return {
       id: g.id,
       code: g.code,
@@ -377,7 +391,9 @@
       kacchaMg: g.kaccha_mg,
       purityE4: g.purity_e4,
       karat: g.karat,
-      fineMg: g.fine_mg,
+      fineMg: pending ? null : g.fine_mg,
+      tunchPending: pending,
+      tunchAt: g.tunch_at || null,
       ratePaise: g.rate_paise,
       valuePaise: g.value_paise,
       rounding: g.rounding,
@@ -481,8 +497,10 @@
       }
       var kaccha = C.parseWeight(input.kacchaWeight, 'Kaccha weight');
       if (!kaccha.ok) v.add('kacchaWeight', kaccha.error);
-      var purity = C.parsePurity(input.purity, 'Purity');
-      if (!purity.ok) v.add('purity', purity.error);
+      // Tunch is optional: leave it empty when it is not known yet ("tunch pending").
+      var tunchGiven = input.purity !== undefined && input.purity !== null && String(input.purity).trim() !== '';
+      var purity = tunchGiven ? C.parsePurity(input.purity, 'Purity') : null;
+      if (purity && !purity.ok) v.add('purity', purity.error);
       var ratePaise = null;
       if (input.rate !== undefined && input.rate !== null && String(input.rate).trim() !== '') {
         var r = C.parseMoney(input.rate, 'Rate');
@@ -495,10 +513,10 @@
 
       var weightRounding = (st.settings && st.settings.weightRounding) || 'HALF_UP';
       var kacchaMg = kaccha.value;
-      var purityE4 = purity.value;
-      var fineMg = C.fineFromKaccha(kacchaMg, purityE4, weightRounding);
-      if (fineMg <= 0) throw badRequest('Fine weight rounds to zero – check weight and purity', { kacchaWeight: 'Too small' });
-      var valuePaise = ratePaise ? C.valueOf(fineMg, ratePaise) : null;
+      var purityE4 = purity ? purity.value : null;
+      var fineMg = purityE4 !== null ? C.fineFromKaccha(kacchaMg, purityE4, weightRounding) : null;
+      if (fineMg !== null && fineMg <= 0) throw badRequest('Fine weight rounds to zero – check weight and purity', { kacchaWeight: 'Too small' });
+      var valuePaise = ratePaise && fineMg !== null ? C.valueOf(fineMg, ratePaise) : null;
 
       assertCreditorUsable(st, creditorId);
       var code = nextCode(st, 'GR');
@@ -521,6 +539,7 @@
         status: 'ACTIVE',
         idempotency_key: key,
         created_at: nowIso(),
+        tunch_at: null,
       };
       st.goods_received.push(row);
       var gr = mapGR(st, row);
@@ -577,6 +596,7 @@
       if (gr.status !== 'ACTIVE') throw conflict(gr.code + ' is already void');
       if (gr.settledMg > 0) throw conflict(gr.code + ' has active settlements against it. Reverse those settlements first.');
       if (txnAt < gr.txnAt) throw badRequest('Reversal date cannot be before the entry date', { txnAt: 'Too early' });
+      if (gr.tunchAt && txnAt < gr.tunchAt) throw badRequest('Reversal date cannot be before the tunch was added', { txnAt: 'Too early' });
       var code = nextCode(st, 'RV');
       st.reversals.push({
         id: nextId(st, 'reversals'),
@@ -598,6 +618,176 @@
         before: gr,
         after: Object.assign({}, after, { reversalCode: code }),
       });
+      return after;
+    });
+  }
+
+  /**
+   * Add the tunch to an entry saved without it. Allowed once; the kaccha weight then becomes
+   * fine weight, payable from the tunch date (shown as its own ledger line).
+   */
+  function addTunch(id, input) {
+    var v = new Validator();
+    var purity = C.parsePurity(input.purity, 'Tunch');
+    if (!purity.ok) v.add('purity', purity.error);
+    var txnAt = parseTxnAt(input.txnAt != null ? input.txnAt : C.localNowInput());
+    if (!txnAt) v.add('txnAt', 'Enter a valid date and time');
+    v.throwIfInvalid();
+    return tx(function (st) {
+      var row = st.goods_received.find(function (g) { return g.id === id; });
+      if (!row) throw notFound('Goods Received entry');
+      var gr = mapGR(st, row);
+      if (gr.status !== 'ACTIVE') throw conflict(gr.code + ' is void');
+      if (!gr.tunchPending) throw conflict(gr.code + ' already has its tunch (' + C.formatPurity(gr.purityE4) + '). Tunch can be added only once.');
+      if (txnAt < gr.txnAt) throw badRequest('Tunch date cannot be before the goods were received', { txnAt: 'Too early' });
+      var fineMg = C.fineFromKaccha(row.kaccha_mg, purity.value, row.rounding);
+      if (fineMg <= 0) throw badRequest('Fine weight rounds to zero – check the tunch', { purity: 'Too small' });
+      row.purity_e4 = purity.value;
+      row.fine_mg = fineMg;
+      row.value_paise = row.rate_paise ? C.valueOf(fineMg, row.rate_paise) : null;
+      row.tunch_at = txnAt;
+      var after = mapGR(st, row);
+      addAudit(st, {
+        entityType: 'GOODS_RECEIVED', entityId: id, entityCode: gr.code, action: 'ADD_TUNCH',
+        before: { purityE4: null, fineMg: null },
+        after: { purityE4: row.purity_e4, fineMg: fineMg, valuePaise: row.value_paise, tunchAt: txnAt },
+      });
+      return after;
+    });
+  }
+
+  /* ---------- Cash deposits: money paid now, rate cut later ---------- */
+  var DEPOSIT_MODE = 'Cash deposit';
+
+  function mapDeposit(st, d) {
+    var c = st.creditors.find(function (x) { return x.id === d.creditor_id; });
+    var rev = st.reversals.find(function (rv) { return rv.target_type === 'DEPOSIT' && rv.target_id === d.id; });
+    return {
+      id: d.id,
+      code: d.code,
+      creditorId: d.creditor_id,
+      creditorNickname: c ? c.nickname : '?',
+      creditorName: c ? c.business_name : '?',
+      txnAt: d.txn_at,
+      amountPaise: d.amount_paise,
+      paymentMode: d.payment_mode,
+      reference: d.reference,
+      remarks: d.remarks,
+      status: d.status,
+      createdAt: d.created_at,
+      reversal: rev ? mapReversal(rev) : null,
+    };
+  }
+
+  function getDeposit(id) {
+    var st = getState();
+    var d = st.cash_deposits.find(function (x) { return x.id === id; });
+    if (!d) throw notFound('Cash deposit');
+    return mapDeposit(st, d);
+  }
+
+  function listDeposits(f) {
+    var st = getState();
+    f = f || {};
+    return st.cash_deposits
+      .filter(function (d) {
+        if (f.creditorId && d.creditor_id !== f.creditorId) return false;
+        if (f.status && d.status !== f.status) return false;
+        if (f.from && d.txn_at < f.from) return false;
+        if (f.to && d.txn_at > f.to + 'T23:59') return false;
+        return true;
+      })
+      .slice()
+      .sort(function (a, b) {
+        if (a.txn_at !== b.txn_at) return a.txn_at < b.txn_at ? 1 : -1;
+        return b.id - a.id;
+      })
+      .map(function (d) { return mapDeposit(st, d); });
+  }
+
+  /** Money used from the deposit by active rate cuts. */
+  function depositUsed(st, creditorId) {
+    var used = 0;
+    st.settlements.forEach(function (s) {
+      if (s.creditor_id !== creditorId || s.status !== 'ACTIVE') return;
+      var mp = st.monetary_payments.find(function (m) { return m.settlement_id === s.id; });
+      if (mp && mp.from_deposit) used += mp.amount_paise;
+    });
+    return used;
+  }
+
+  /** deposit balance = active deposits (optionally only those on/before a date) − money already used from them */
+  function depositBalanceIn(st, creditorId, asOf) {
+    var dep = 0;
+    st.cash_deposits.forEach(function (d) {
+      if (d.creditor_id === creditorId && d.status === 'ACTIVE' && (!asOf || d.txn_at <= asOf)) dep += d.amount_paise;
+    });
+    return dep - depositUsed(st, creditorId);
+  }
+
+  function createDeposit(input) {
+    return tx(function (st) {
+      var key = str(input.idempotencyKey, 80);
+      if (key) {
+        var existing = st.cash_deposits.find(function (d) { return d.idempotency_key === key; });
+        if (existing) return mapDeposit(st, existing);
+      }
+      var settings = Object.assign({}, DEFAULT_SETTINGS, st.settings);
+      var v = new Validator();
+      var creditorId = Number(input.creditorId);
+      if (!Number.isInteger(creditorId) || creditorId <= 0) v.add('creditorId', 'Select a firm');
+      var txnAt = parseTxnAt(input.txnAt != null ? input.txnAt : C.localNowInput());
+      if (!txnAt) v.add('txnAt', 'Enter a valid date and time');
+      var a = C.parseMoney(input.amount, 'Amount');
+      if (!a.ok) v.add('amount', a.error);
+      var paymentMode = str(input.paymentMode, 40);
+      if (!paymentMode) v.add('paymentMode', 'Select a payment mode');
+      else if (settings.paymentModes.indexOf(paymentMode) === -1) v.add('paymentMode', 'Unknown payment mode');
+      var reference = str(input.reference, 80);
+      var remarks = str(input.remarks, 1000);
+      v.throwIfInvalid();
+      assertCreditorUsable(st, creditorId);
+      var row = {
+        id: nextId(st, 'cash_deposits'),
+        code: nextCode(st, 'CD'),
+        creditor_id: creditorId,
+        txn_at: txnAt,
+        amount_paise: a.value,
+        payment_mode: paymentMode,
+        reference: reference,
+        remarks: remarks,
+        status: 'ACTIVE',
+        idempotency_key: key,
+        created_at: nowIso(),
+      };
+      st.cash_deposits.push(row);
+      var d = mapDeposit(st, row);
+      addAudit(st, { entityType: 'DEPOSIT', entityId: d.id, entityCode: d.code, action: 'CREATE', after: d });
+      return d;
+    });
+  }
+
+  /** Only the part of the deposit not yet used in rate cutting can be reversed. */
+  function reverseDeposit(id, input) {
+    var reason = str(input.reason, 300);
+    if (!reason) throw badRequest('A reason is required', { reason: 'Required' });
+    var txnAt = parseTxnAt(input.txnAt != null ? input.txnAt : C.localNowInput());
+    if (!txnAt) throw badRequest('Enter a valid date', { txnAt: 'Invalid' });
+    return tx(function (st) {
+      var row = st.cash_deposits.find(function (d) { return d.id === id; });
+      if (!row) throw notFound('Cash deposit');
+      var d = mapDeposit(st, row);
+      if (d.status !== 'ACTIVE') throw conflict(d.code + ' is already reversed');
+      if (txnAt < d.txnAt) throw badRequest('Reversal date cannot be before the deposit date', { txnAt: 'Too early' });
+      var bal = depositBalanceIn(st, d.creditorId, null);
+      if (bal < d.amountPaise) {
+        throw conflict(d.code + ' cannot be reversed: only ' + C.formatINR(bal) + " of this firm's deposit is unused. Reverse the rate cuts that used the deposit first.");
+      }
+      var code = nextCode(st, 'RV');
+      st.reversals.push({ id: nextId(st, 'reversals'), code: code, target_type: 'DEPOSIT', target_id: id, reason: reason, txn_at: txnAt, created_at: nowIso() });
+      row.status = 'REVERSED';
+      var after = mapDeposit(st, row);
+      addAudit(st, { entityType: 'DEPOSIT', entityId: id, entityCode: d.code, action: 'REVERSE', reason: reason, before: { status: d.status }, after: { status: after.status, reversalCode: code } });
       return after;
     });
   }
@@ -626,6 +816,7 @@
       ratePaise: mp ? mp.rate_paise : null,
       paymentMode: mp ? mp.payment_mode : null,
       reference: mp ? mp.reference : null,
+      fromDeposit: !!(mp && mp.from_deposit),
       adjKacchaMg: ma ? ma.kaccha_mg : null,
       adjPurityE4: ma ? ma.purity_e4 : null,
       allocations: allocationsFor(st, 'settlement', s.id),
@@ -711,6 +902,7 @@
       var reference = null;
       var adjKacchaMg = 0;
       var adjPurityE4 = 0;
+      var fromDeposit = method === 'MONETARY' && (input.fromDeposit === true || input.fromDeposit === 1 || input.fromDeposit === '1');
 
       if (method === 'MONETARY') {
         var a = C.parseMoney(input.amount, 'Settlement amount');
@@ -719,9 +911,14 @@
         var r = C.parseMoney(input.rate, 'Metal rate');
         if (!r.ok) v.add('rate', r.error);
         else ratePaise = r.value;
-        paymentMode = str(input.paymentMode, 40);
-        if (!paymentMode) v.add('paymentMode', 'Select a payment mode');
-        else if (settings.paymentModes.indexOf(paymentMode) === -1) v.add('paymentMode', 'Unknown payment mode');
+        if (fromDeposit) {
+          // The money was already paid as a cash deposit; this only cuts the rate on it.
+          paymentMode = DEPOSIT_MODE;
+        } else {
+          paymentMode = str(input.paymentMode, 40);
+          if (!paymentMode) v.add('paymentMode', 'Select a payment mode');
+          else if (settings.paymentModes.indexOf(paymentMode) === -1) v.add('paymentMode', 'Unknown payment mode');
+        }
         reference = str(input.reference, 80);
         if (a.ok && r.ok) {
           totalFineMg = C.fineFromAmount(amountPaise, ratePaise, rounding);
@@ -764,6 +961,17 @@
       }
 
       assertCreditorUsable(st, creditorId);
+      if (fromDeposit) {
+        var available = depositBalanceIn(st, creditorId, txnAt);
+        if (amountPaise > available) {
+          throw badRequest(
+            available <= 0
+              ? 'This firm has no cash deposit to use on this date'
+              : 'Only ' + C.formatINR(available) + ' of cash deposit is available for this firm on this date',
+            { amount: 'More than the cash deposit' }
+          );
+        }
+      }
       var prepared = allocs.map(function (item) {
         var grRow = st.goods_received.find(function (g) { return g.id === item.grId; });
         if (!grRow) throw notFound('Goods Received entry');
@@ -771,6 +979,14 @@
         if (gr.creditorId !== creditorId) throw badRequest(gr.code + ' does not belong to the selected creditor');
         if (gr.metal !== metal) throw badRequest(gr.code + ' is ' + gr.metal.toLowerCase() + ', not ' + metal.toLowerCase());
         if (gr.status !== 'ACTIVE') throw conflict(gr.code + ' is void and cannot be settled');
+        if (gr.tunchPending) {
+          var tf = {};
+          tf['alloc.' + gr.id] = 'Tunch pending';
+          throw badRequest(gr.code + ': add the tunch first. Rate cannot be cut on kaccha weight.', tf);
+        }
+        if (gr.tunchAt && txnAt < gr.tunchAt) {
+          throw badRequest('Settlement date cannot be before the tunch of ' + gr.code + ' was added (' + gr.tunchAt.replace('T', ' ') + ')', { txnAt: 'Too early' });
+        }
         if (item.mg > gr.outstandingMg) {
           var f = {};
           f['alloc.' + gr.id] = 'Exceeds outstanding';
@@ -812,6 +1028,7 @@
           rate_paise: ratePaise,
           payment_mode: paymentMode,
           reference: reference,
+          from_deposit: fromDeposit ? 1 : 0,
         });
       } else {
         st.metal_adjustments.push({
@@ -907,7 +1124,11 @@
       var c = cMap[g.creditor_id];
       var nick = c ? c.nickname : '?';
       var rev = revFor['GOODS_RECEIVED:' + g.id];
+      var pendingNow = g.purity_e4 == null; // tunch still not known
+      var tunchLater = !pendingNow && !!g.tunch_at; // received kaccha-only, tunch added afterwards
+      var kacchaOnly = pendingNow || tunchLater;
       var parts = [g.entry_kind === 'OPENING' ? 'Opening balance' : 'Goods received'];
+      if (kacchaOnly) parts.push('tunch pending');
       if (g.karat) parts.push(g.karat + 'KT');
       if (g.pieces != null) parts.push(g.pieces + ' pcs');
       events.push({
@@ -915,11 +1136,26 @@
         category: g.entry_kind === 'OPENING' ? 'OPENING' : 'GOODS_RECEIVED',
         code: g.code, refType: 'GOODS_RECEIVED', refId: g.id,
         creditorId: g.creditor_id, creditorNickname: nick, metal: g.metal,
-        description: parts.join(' · '), kacchaMg: g.kaccha_mg, purityE4: g.purity_e4, ratePaise: g.rate_paise,
-        receivedValuePaise: g.value_paise, paidPaise: null, reversesCode: null, reversedByCode: rev ? rev.code : null,
-        remarks: g.remarks, deltas: [{ grId: g.id, mg: g.fine_mg }], allocations: [],
-        register: { id: g.id, code: g.code, creditorId: g.creditor_id, metal: g.metal, ratePaise: g.rate_paise, outstandingMg: 0 },
+        description: parts.join(' · '), kacchaMg: g.kaccha_mg, purityE4: kacchaOnly ? null : g.purity_e4, ratePaise: g.rate_paise,
+        receivedValuePaise: kacchaOnly ? null : g.value_paise, paidPaise: null, reversesCode: null, reversedByCode: rev ? rev.code : null,
+        remarks: g.remarks,
+        deltas: kacchaOnly ? [] : [{ grId: g.id, mg: g.fine_mg }],
+        pending: kacchaOnly ? [{ grId: g.id, mg: g.kaccha_mg }] : [],
+        allocations: [],
+        register: { id: g.id, code: g.code, creditorId: g.creditor_id, metal: g.metal, ratePaise: g.rate_paise, outstandingMg: 0, pendingKacchaMg: 0 },
       });
+      if (tunchLater) {
+        // Kaccha becomes fine on the day the tunch is added.
+        events.push({
+          txnAt: g.tunch_at, createdAt: g.tunch_at, order: 0, seq: g.id,
+          category: 'TUNCH', code: g.code, refType: 'GOODS_RECEIVED', refId: g.id,
+          creditorId: g.creditor_id, creditorNickname: nick, metal: g.metal,
+          description: 'Tunch added to ' + g.code + ' · ' + C.formatGrams(g.kaccha_mg) + ' kaccha @ ' + C.formatPurity(g.purity_e4),
+          kacchaMg: g.kaccha_mg, purityE4: g.purity_e4, ratePaise: g.rate_paise, receivedValuePaise: g.value_paise, paidPaise: null,
+          reversesCode: null, reversedByCode: rev ? rev.code : null, remarks: null,
+          deltas: [{ grId: g.id, mg: g.fine_mg }], pending: [{ grId: g.id, mg: -g.kaccha_mg }], allocations: [],
+        });
+      }
       if (rev) {
         events.push({
           txnAt: rev.txn_at, createdAt: rev.created_at, order: 2, seq: rev.id,
@@ -928,10 +1164,41 @@
           description: 'Void of ' + g.code + ' · ' + rev.reason, kacchaMg: null, purityE4: null, ratePaise: g.rate_paise,
           receivedValuePaise: g.value_paise != null ? -g.value_paise : null, paidPaise: null,
           reversesCode: g.code, reversedByCode: null, remarks: rev.reason,
-          deltas: [{ grId: g.id, mg: -g.fine_mg }], allocations: [],
+          deltas: pendingNow ? [] : [{ grId: g.id, mg: -g.fine_mg }],
+          pending: pendingNow ? [{ grId: g.id, mg: -g.kaccha_mg }] : [],
+          allocations: [],
         });
       }
     });
+
+    // Cash deposits belong to no metal: shown only when the view is not limited to one metal.
+    if (!scope.metal) {
+      (st.cash_deposits || []).forEach(function (d) {
+        if (scope.creditorId && d.creditor_id !== scope.creditorId) return;
+        var c = cMap[d.creditor_id];
+        var nick = c ? c.nickname : '?';
+        var rev = revFor['DEPOSIT:' + d.id];
+        events.push({
+          txnAt: d.txn_at, createdAt: d.created_at, order: 1, seq: d.id,
+          category: 'DEPOSIT', code: d.code, refType: 'DEPOSIT', refId: d.id,
+          creditorId: d.creditor_id, creditorNickname: nick, metal: null,
+          description: 'Cash deposit · rate not cut yet · ' + d.payment_mode + (d.reference ? ' · Ref ' + d.reference : ''),
+          kacchaMg: null, purityE4: null, ratePaise: null, receivedValuePaise: null, paidPaise: d.amount_paise,
+          reversesCode: null, reversedByCode: rev ? rev.code : null, remarks: d.remarks, deltas: [], allocations: [],
+          depositDelta: d.amount_paise,
+        });
+        if (rev) {
+          events.push({
+            txnAt: rev.txn_at, createdAt: rev.created_at, order: 2, seq: rev.id,
+            category: 'REVERSAL', code: rev.code, refType: 'DEPOSIT', refId: d.id,
+            creditorId: d.creditor_id, creditorNickname: nick, metal: null,
+            description: 'Reversal of ' + d.code + ' · ' + rev.reason, kacchaMg: null, purityE4: null, ratePaise: null,
+            receivedValuePaise: null, paidPaise: -d.amount_paise, reversesCode: d.code, reversedByCode: null, remarks: rev.reason,
+            deltas: [], allocations: [], depositDelta: -d.amount_paise,
+          });
+        }
+      });
+    }
 
     st.settlements.forEach(function (s) {
       if (scope.creditorId && s.creditor_id !== scope.creditorId) return;
@@ -944,8 +1211,13 @@
       var al = allocBySt[s.id] || [];
       var allocations = al.map(function (a) { return { code: a.gr_code, fineMg: a.fine_mg, amountPaise: a.amount_paise }; });
       var monetary = s.method === 'MONETARY';
+      // Money taken from a cash deposit was already counted as paid on the deposit day.
+      var fromDep = monetary && !!mp.from_deposit;
+      var depOk = fromDep && !scope.metal; // deposit balance is only tracked in all-metal views
       var description = monetary
-        ? ('Rate cut @ ' + C.formatRate(mp.rate_paise) + ' · ' + mp.payment_mode + (mp.reference ? ' · Ref ' + mp.reference : ''))
+        ? (fromDep
+          ? 'Rate cut @ ' + C.formatRate(mp.rate_paise) + ' · from cash deposit ' + C.formatINR(mp.amount_paise)
+          : 'Rate cut @ ' + C.formatRate(mp.rate_paise) + ' · ' + mp.payment_mode + (mp.reference ? ' · Ref ' + mp.reference : ''))
         : ('Metal adjustment · ' + C.formatGrams(ma.kaccha_mg) + ' @ ' + C.formatPurity(ma.purity_e4));
       events.push({
         txnAt: s.txn_at, createdAt: s.created_at, order: 1, seq: s.id,
@@ -953,22 +1225,24 @@
         creditorId: s.creditor_id, creditorNickname: nick, metal: s.metal, description: description,
         kacchaMg: monetary ? null : ma.kaccha_mg, purityE4: monetary ? null : ma.purity_e4,
         ratePaise: monetary ? mp.rate_paise : null,
-        receivedValuePaise: null, paidPaise: monetary ? mp.amount_paise : null,
+        receivedValuePaise: null, paidPaise: monetary && !fromDep ? mp.amount_paise : null,
         reversesCode: null, reversedByCode: rev ? rev.code : null, remarks: s.remarks,
         deltas: al.map(function (a) { return { grId: a.goods_received_id, mg: -a.fine_mg }; }),
         allocations: allocations,
+        depositDelta: depOk ? -mp.amount_paise : undefined,
       });
       if (rev) {
         events.push({
           txnAt: rev.txn_at, createdAt: rev.created_at, order: 2, seq: rev.id,
           category: 'REVERSAL', code: rev.code, refType: 'SETTLEMENT', refId: s.id,
           creditorId: s.creditor_id, creditorNickname: nick, metal: s.metal,
-          description: 'Reversal of ' + s.code + ' · ' + rev.reason, kacchaMg: null, purityE4: null,
+          description: 'Reversal of ' + s.code + ' · ' + rev.reason + (fromDep ? ' · money goes back to cash deposit' : ''), kacchaMg: null, purityE4: null,
           ratePaise: monetary ? mp.rate_paise : null,
-          receivedValuePaise: null, paidPaise: monetary ? -mp.amount_paise : null,
+          receivedValuePaise: null, paidPaise: monetary && !fromDep ? -mp.amount_paise : null,
           reversesCode: s.code, reversedByCode: null, remarks: rev.reason,
           deltas: al.map(function (a) { return { grId: a.goods_received_id, mg: a.fine_mg }; }),
           allocations: allocations.map(function (a) { return Object.assign({}, a, { amountPaise: a.amountPaise != null ? -a.amountPaise : null }); }),
+          depositDelta: depOk ? mp.amount_paise : undefined,
         });
       }
     });
@@ -985,6 +1259,7 @@
   function replay(events, until) {
     var state = new Map();
     var bal = { GOLD: { mg: 0, book: 0 }, SILVER: { mg: 0, book: 0 } };
+    var deposit = {};
     var rows = [];
     var limit = until ? (until.length === 10 ? until + 'T23:59' : until) : null;
     for (var i = 0; i < events.length; i++) {
@@ -1002,8 +1277,19 @@
         fineDelta += d.mg;
         if (g.ratePaise) bookDelta += C.valueOf(g.outstandingMg, g.ratePaise) - C.valueOf(before, g.ratePaise);
       }
-      bal[e.metal].mg += fineDelta;
-      bal[e.metal].book += bookDelta;
+      (e.pending || []).forEach(function (pd) {
+        var pg = state.get(pd.grId);
+        if (pg) pg.pendingKacchaMg += pd.mg;
+      });
+      var depositBalance = null;
+      if (e.depositDelta !== undefined) {
+        depositBalance = (deposit[e.creditorId] || 0) + e.depositDelta;
+        deposit[e.creditorId] = depositBalance;
+      }
+      if (e.metal) {
+        bal[e.metal].mg += fineDelta;
+        bal[e.metal].book += bookDelta;
+      }
       rows.push({
         key: e.category + ':' + e.code,
         txnAt: e.txnAt, category: e.category, code: e.code, refType: e.refType, refId: e.refId,
@@ -1012,7 +1298,8 @@
         metal: e.metal, description: e.description, kacchaMg: e.kacchaMg, purityE4: e.purityE4,
         fineDeltaMg: fineDelta, ratePaise: e.ratePaise,
         receivedValuePaise: e.receivedValuePaise, paidPaise: e.paidPaise, bookDeltaPaise: bookDelta,
-        balanceMg: bal[e.metal].mg, balanceBookPaise: bal[e.metal].book,
+        balanceMg: e.metal ? bal[e.metal].mg : 0, balanceBookPaise: e.metal ? bal[e.metal].book : 0,
+        depositBalancePaise: depositBalance,
         allocations: e.allocations, remarks: e.remarks,
       });
     }
@@ -1030,9 +1317,9 @@
     var shown = [];
     for (var i = 0; i < rep.rows.length; i++) {
       var r = rep.rows[i];
-      closing[r.metal] = { mg: r.balanceMg, bookPaise: r.balanceBookPaise };
+      if (r.metal) closing[r.metal] = { mg: r.balanceMg, bookPaise: r.balanceBookPaise };
       if (q.from && r.txnAt < q.from) {
-        opening[r.metal] = { mg: r.balanceMg, bookPaise: r.balanceBookPaise };
+        if (r.metal) opening[r.metal] = { mg: r.balanceMg, bookPaise: r.balanceBookPaise };
         continue;
       }
       if (q.categories && q.categories.length && q.categories.indexOf(r.category) === -1) continue;
@@ -1059,7 +1346,7 @@
   }
 
   /* ---------- Analytics ---------- */
-  function emptyBalance() { return { outstandingMg: 0, bookValuePaise: 0, unvaluedMg: 0 }; }
+  function emptyBalance() { return { outstandingMg: 0, bookValuePaise: 0, unvaluedMg: 0, pendingKacchaMg: 0, pendingCount: 0 }; }
 
   function creditorsWithBalances() {
     var st = getState();
@@ -1071,11 +1358,16 @@
       b.outstandingMg += g.outstandingMg;
       if (g.ratePaise) b.bookValuePaise += C.valueOf(g.outstandingMg, g.ratePaise);
       else b.unvaluedMg += g.outstandingMg;
+      if (g.pendingKacchaMg > 0) {
+        b.pendingKacchaMg += g.pendingKacchaMg;
+        b.pendingCount++;
+      }
       map.set(g.creditorId, entry);
     });
 
+    // Money paid = cash deposits + direct rate-cut payments (money used from a deposit is not counted again).
     var mpBySt = {};
-    st.monetary_payments.forEach(function (m) { mpBySt[m.settlement_id] = m.amount_paise; });
+    st.monetary_payments.forEach(function (m) { if (!m.from_deposit) mpBySt[m.settlement_id] = m.amount_paise; });
 
     return listCreditors().map(function (c) {
       var b = map.get(c.id) || { GOLD: emptyBalance(), SILVER: emptyBalance() };
@@ -1098,11 +1390,18 @@
           if (!lastAt || s.txn_at > lastAt) lastAt = s.txn_at;
         }
       });
+      (st.cash_deposits || []).forEach(function (d) {
+        if (d.creditor_id === c.id) {
+          if (d.status === 'ACTIVE') paid += d.amount_paise;
+          if (!lastAt || d.txn_at > lastAt) lastAt = d.txn_at;
+        }
+      });
       return Object.assign({}, c, {
         gold: b.GOLD,
         silver: b.SILVER,
         totalReceivedValuePaise: recVal,
         totalPaidPaise: paid,
+        depositBalancePaise: depositBalanceIn(st, c.id, null),
         entryCount: entryCount,
         lastActivityAt: lastAt,
       });
@@ -1122,7 +1421,7 @@
   }
 
   function isEmptyState(st) {
-    return st.creditors.length + st.goods_received.length === 0;
+    return st.creditors.length + st.goods_received.length + (st.cash_deposits || []).length === 0;
   }
 
   function isEmpty() {
@@ -1201,6 +1500,10 @@
       creditorId: raj.id, metal: 'SILVER', method: 'METAL', txnAt: demoAt(50, 12, 30), adjKacchaWeight: '1500', adjPurity: '92.5',
       allocations: [{ goodsReceivedId: s2.id, fineWeight: C.gramsPlain(sAdjFine) }], remarks: 'Old silver ornaments exchanged',
     });
+
+    // Dec 2026 features: goods received before the tunch is known, and cash paid before the rate is cut.
+    createGR({ creditorId: ganesh.id, metal: 'GOLD', txnAt: demoAt(3, 11, 0), kacchaWeight: '58', remarks: 'Tunch report awaited' });
+    createDeposit({ creditorId: ganesh.id, txnAt: demoAt(2, 12, 0), amount: '500000', paymentMode: 'Bank Transfer', reference: 'UTR6610045' });
     return { creditors: 5 };
   }
 
@@ -1240,6 +1543,11 @@
     createGR: createGR,
     updateGRNotes: updateGRNotes,
     voidGR: voidGR,
+    addTunch: addTunch,
+    listDeposits: listDeposits,
+    getDeposit: getDeposit,
+    createDeposit: createDeposit,
+    reverseDeposit: reverseDeposit,
     listSettlements: listSettlements,
     getSettlement: getSettlement,
     lastRates: lastRates,

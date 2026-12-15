@@ -215,6 +215,8 @@
     METAL: 'Metal adjustment',
     REVERSAL: 'Reversal',
     VOID: 'Entry voided',
+    DEPOSIT: 'Cash deposit',
+    TUNCH: 'Tunch added',
   };
 
   function signedGrams(mg) {

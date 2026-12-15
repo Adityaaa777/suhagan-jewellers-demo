@@ -23,6 +23,8 @@
       creditorId: ctx.params.get('creditor') ? Number(ctx.params.get('creditor')) : null,
       metal: ctx.params.get('metal') === 'SILVER' ? 'SILVER' : 'GOLD',
       method: 'MONETARY',
+      // Money only: NOW = pay & cut rate now; USE_DEPOSIT = cut rate on cash given earlier; DEPOSIT_ONLY = give cash, cut rate later
+      moneyKind: ctx.params.get('deposit') === '1' ? 'DEPOSIT_ONLY' : 'NOW',
       txnAt: C.localNowInput(),
       amount: '',
       rate: '',
@@ -82,15 +84,18 @@
             '</div>' +
             '<div data-rc-pay-fields></div>' +
             '<div class="rc-result mt">' +
-              '<div class="l">This settles</div>' +
+              '<div class="l" data-rc-settled-label>This settles</div>' +
               '<div class="v c-paid" data-rc-settled-val>—</div>' +
               '<div class="small muted" data-rc-settled-formula>Amount ÷ rate</div>' +
             '</div>' +
             '<div class="err-box mt" data-rc-err-box style="display:none"></div>' +
           '</div></div>' +
 
-          /* Step 3 */
-          '<div class="card">' +
+          /* Step 3 (not needed when only giving cash) */
+          '<div class="card" data-rc-dep-note style="display:none"><div class="card-body">' +
+            UI.noticeHtml('info', 'Step 3 is not needed: no entries are settled now. The cash is saved as a deposit for this firm and shows on the firm page as "Cash deposit".') +
+          '</div></div>' +
+          '<div class="card" data-rc-step3>' +
             '<div class="card-head"><div>' +
               '<h3><span class="section-badge" style="display:inline-grid;margin-right:8px">3</span>Which entries does this settle?</h3>' +
               '<div class="sub">Choose "Adjust from total", or tick the entries. The weight is used up oldest first.</div>' +
@@ -132,7 +137,20 @@
       return S.eligibleGR(st.creditorId, st.metal);
     }
 
+    /** Firm balances (cash deposit left, tunch-pending kaccha). */
+    function firmBalances() {
+      if (!st.creditorId) return null;
+      try { return S.getCreditorWithBalances(st.creditorId); } catch (_e) { return null; }
+    }
+
     function computeState() {
+      var firm = firmBalances();
+      var depBal = firm ? firm.depositBalancePaise || 0 : 0;
+      // "Use cash deposit" makes no sense once the firm has none left.
+      if (st.moneyKind === 'USE_DEPOSIT' && depBal <= 0) st.moneyKind = 'NOW';
+      var depositOnly = st.method === 'MONETARY' && st.moneyKind === 'DEPOSIT_ONLY';
+      var useDep = st.method === 'MONETARY' && st.moneyKind === 'USE_DEPOSIT';
+      var pendingKaccha = firm ? firm[st.metal === 'GOLD' ? 'gold' : 'silver'].pendingKacchaMg || 0 : 0;
       var entries = getEntries();
       var selEntries = st.fromTotal ? entries : entries.filter(function (e) { return st.selected.indexOf(e.id) !== -1; });
       var selectedOutstanding = selEntries.reduce(function (s, e) { return s + e.outstandingMg; }, 0);
@@ -143,9 +161,11 @@
       var kacchaP = C.parseWeight(st.adjKaccha, 'Metal given');
       var purityP = C.parsePurity(st.adjPurity, 'Purity');
 
-      var settledMg = st.method === 'MONETARY'
-        ? (amountP.ok && rateP.ok ? C.fineFromAmount(amountP.value, rateP.value, rounding) : null)
-        : (kacchaP.ok && purityP.ok ? C.fineFromKaccha(kacchaP.value, purityP.value, rounding) : null);
+      var settledMg = depositOnly
+        ? null
+        : st.method === 'MONETARY'
+          ? (amountP.ok && rateP.ok ? C.fineFromAmount(amountP.value, rateP.value, rounding) : null)
+          : (kacchaP.ok && purityP.ok ? C.fineFromKaccha(kacchaP.value, purityP.value, rounding) : null);
 
       var left = settledMg != null ? settledMg : 0;
       var allocParsed = selEntries.map(function (e) {
@@ -168,24 +188,33 @@
       var errors = {};
       if (!st.creditorId) errors.creditor = 'Choose a firm';
       if (!st.txnAt) errors.txnAt = 'Enter the date';
-      if (st.method === 'MONETARY') {
+      if (depositOnly) {
+        // Only giving cash: no rate, no entries.
         if (!amountP.ok) errors.amount = amountP.error;
-        if (!rateP.ok) errors.rate = rateP.error;
         if (!st.mode) errors.mode = 'Choose how it was paid';
+      } else if (st.method === 'MONETARY') {
+        if (!amountP.ok) errors.amount = amountP.error;
+        else if (useDep && amountP.value > depBal) errors.amount = 'Only ' + C.formatINR(depBal) + ' cash deposit is left for this firm';
+        if (!rateP.ok) errors.rate = rateP.error;
+        if (!useDep && !st.mode) errors.mode = 'Choose how it was paid';
       } else {
         if (!kacchaP.ok) errors.adjKaccha = kacchaP.error;
         if (!purityP.ok) errors.adjPurity = purityP.error;
       }
-      if (settledMg === 0) errors.settled = 'This settles 0 g — check the numbers';
-      if (selEntries.length === 0) errors.selection = 'In step 3, choose "Adjust from total" or tick at least one entry';
+      if (depositOnly) {
+        // nothing to settle or allocate
+      } else if (settledMg === 0) errors.settled = 'This settles 0 g — check the numbers';
+      if (depositOnly) {
+        // no entries needed
+      } else if (selEntries.length === 0) errors.selection = 'In step 3, choose "Adjust from total" or tick at least one entry';
       else if (settledMg !== null && settledMg > selectedOutstanding) {
         errors.settled = st.fromTotal
           ? 'This settles ' + C.formatGrams(settledMg) + ', but only ' + C.formatGrams(selectedOutstanding) + ' is pending in total.'
           : 'This settles ' + C.formatGrams(settledMg) + ', but the ticked entries only have ' + C.formatGrams(selectedOutstanding) + ' left. Tick more entries or choose "Adjust from total".';
       }
-      var latest = selEntries.reduce(function (m, x) { return x.txnAt > m ? x.txnAt : m; }, '');
+      var latest = depositOnly ? '' : selEntries.reduce(function (m, x) { var t = x.tunchAt && x.tunchAt > x.txnAt ? x.tunchAt : x.txnAt; return t > m ? t : m; }, '');
       if (latest && st.txnAt && st.txnAt < latest) errors.txnAt = 'Date cannot be before the ticked entries (' + C.fmtDateTime(latest) + ')';
-      if (st.manual && !st.fromTotal) {
+      if (!depositOnly && st.manual && !st.fromTotal) {
         allocParsed.forEach(function (a) { if (a.error) errors['alloc.' + a.e.id] = a.error; });
         if (diffMg !== null && diffMg !== 0 && !errors.settled) {
           errors.allocation = diffMg > 0 ? C.formatGrams(diffMg) + ' still to split' : 'Split is ' + C.formatGrams(-diffMg) + ' too much';
@@ -205,6 +234,10 @@
         used: used,
         diffMg: diffMg,
         errors: errors,
+        depBal: depBal,
+        depositOnly: depositOnly,
+        useDep: useDep,
+        pendingKaccha: pendingKaccha,
       };
     }
 
@@ -215,27 +248,58 @@
       var mLbl = C.metalLabel(st.metal);
 
       if (st.method === 'MONETARY') {
+        var firm = firmBalances();
+        var depBal = firm ? firm.depositBalancePaise || 0 : 0;
+        if (st.moneyKind === 'USE_DEPOSIT' && depBal <= 0) st.moneyKind = 'NOW';
+        var kinds = [['NOW', 'Pay & cut rate now']];
+        if (depBal > 0) kinds.push(['USE_DEPOSIT', 'Use cash deposit (' + C.formatINR(depBal) + ')']);
+        kinds.push(['DEPOSIT_ONLY', 'Only give cash – cut rate later']);
+        var depOnly = st.moneyKind === 'DEPOSIT_ONLY';
+        var useDep = st.moneyKind === 'USE_DEPOSIT';
         wrap.innerHTML =
+          '<div class="segmented mt rc-kind" role="radiogroup" data-rc-kind>' +
+            kinds.map(function (k) { return '<button type="button" data-val="' + k[0] + '"' + (st.moneyKind === k[0] ? ' class="on"' : '') + '>' + esc(k[1]) + '</button>'; }).join('') +
+          '</div>' +
           '<div class="form-grid mt">' +
             '<div class="field">' +
-              '<label>Amount paid<span class="req">*</span></label>' +
+              '<label>' + (useDep ? 'Amount to use from deposit' : depOnly ? 'Cash given' : 'Amount paid') + '<span class="req">*</span></label>' +
               '<div class="input-wrap prefix"><span class="input-affix start">₹</span><input class="input num" inputmode="decimal" autocomplete="off" data-rc-in="amount" value="' + esc(st.amount) + '" placeholder="0" /></div>' +
+              (useDep ? '<span class="hint">Deposit left: ' + esc(C.formatINR(depBal)) + ' <button type="button" class="btn xs ghost" data-rc-use-all>Use all</button></span>' : '') +
               '<span class="error-text" data-rc-err="amount" style="display:none"></span>' +
             '</div>' +
+            (depOnly ? '' :
             '<div class="field">' +
               '<label>' + esc(mLbl) + ' rate (per gram)<span class="req">*</span></label>' +
               '<div class="input-wrap prefix suffix"><span class="input-affix start">₹</span><input class="input num" inputmode="decimal" autocomplete="off" data-rc-in="rate" value="' + esc(st.rate) + '" placeholder="Today\'s rate" /><span class="input-affix">/g</span></div>' +
               (last ? '<span class="hint" data-rc-rate-hint>Last rate: ' + esc(C.formatRate(last.ratePaise)) + ' on ' + esc(C.fmtDate(last.txnAt)) + ' <button type="button" class="btn xs ghost" data-rc-use-rate>Use</button></span>' : '') +
               '<span class="error-text" data-rc-err="rate" style="display:none"></span>' +
-            '</div>' +
+            '</div>') +
+            (useDep ? '' :
             '<div class="field">' +
               '<label>Paid by<span class="req">*</span></label>' +
               '<select class="select" data-rc-in="mode">' +
                 settings.paymentModes.map(function (m) { return '<option value="' + esc(m) + '"' + (st.mode === m ? ' selected' : '') + '>' + esc(m) + '</option>'; }).join('') +
               '</select>' +
               '<span class="error-text" data-rc-err="mode" style="display:none"></span>' +
-            '</div>' +
+            '</div>') +
           '</div>';
+
+        wrap.querySelectorAll('[data-rc-kind] button').forEach(function (b) {
+          b.addEventListener('click', function () {
+            st.moneyKind = b.getAttribute('data-val');
+            st.touched = false;
+            renderPayFields();
+            updateDynamic(true);
+          });
+        });
+        var useAll = wrap.querySelector('[data-rc-use-all]');
+        if (useAll) {
+          useAll.addEventListener('click', function () {
+            st.amount = C.rupeesPlain(depBal);
+            wrap.querySelector('[data-rc-in="amount"]').value = st.amount;
+            updateDynamic(true);
+          });
+        }
 
         var useBtn = wrap.querySelector('[data-rc-use-rate]');
         if (useBtn && last) {
@@ -285,7 +349,11 @@
         return;
       }
       if (entries.length === 0) {
-        listWrap.innerHTML = UI.emptyHtml('Nothing pending', 'All ' + esc(metalName) + ' from ' + esc(creditor ? creditor.businessName : '') + ' is already settled.');
+        var fb = firmBalances();
+        var pk = fb ? fb[st.metal === 'GOLD' ? 'gold' : 'silver'].pendingKacchaMg || 0 : 0;
+        listWrap.innerHTML = UI.emptyHtml('Nothing pending', pk > 0
+          ? esc(C.formatGrams(pk)) + ' kaccha ' + esc(metalName) + ' is waiting for its tunch. Add the tunch in Goods Received first, then cut the rate.'
+          : 'All ' + esc(metalName) + ' from ' + esc(creditor ? creditor.businessName : '') + ' is already settled.');
         return;
       }
 
@@ -374,13 +442,22 @@
       var owedEl = root.querySelector('[data-rc-owed]');
       if (creditor) {
         owedEl.style.display = '';
-        owedEl.innerHTML = 'You owe ' + esc(creditor.businessName) + ': <strong class="c-outstanding">' + esc(C.formatGrams(c.creditorOutstanding)) + '</strong> fine ' + esc(metalName);
+        owedEl.innerHTML = 'You owe ' + esc(creditor.businessName) + ': <strong class="c-outstanding">' + esc(C.formatGrams(c.creditorOutstanding)) + '</strong> fine ' + esc(metalName) +
+          (c.pendingKaccha > 0 ? '<div class="small muted">+ ' + esc(C.formatGrams(c.pendingKaccha)) + ' kaccha ' + esc(metalName) + ' with tunch pending (add tunch in Goods Received before cutting rate)</div>' : '') +
+          (c.depBal > 0 ? '<div class="small">Cash deposit with them (rate not cut yet): <strong class="c-paid">' + esc(C.formatINR(c.depBal)) + '</strong></div>' : '');
       } else {
         owedEl.style.display = 'none';
       }
 
-      root.querySelector('[data-rc-settled-val]').textContent =
-        c.settledMg !== null ? C.formatGrams(c.settledMg) + ' fine ' + metalName : '—';
+      root.querySelector('[data-rc-step3]').style.display = c.depositOnly ? 'none' : '';
+      root.querySelector('[data-rc-dep-note]').style.display = c.depositOnly ? '' : 'none';
+      root.querySelector('[data-rc-settled-label]').textContent = c.depositOnly ? 'Kept as cash deposit' : 'This settles';
+      root.querySelector('[data-rc-settled-formula]').textContent = c.depositOnly
+        ? 'No rate is cut now. Later choose "Use cash deposit" to cut the rate on it.'
+        : st.method === 'MONETARY' ? 'Amount ÷ rate' : 'Weight × purity ÷ 100';
+      root.querySelector('[data-rc-settled-val]').textContent = c.depositOnly
+        ? (c.amountP.ok ? C.formatINR(c.amountP.value) : '—')
+        : c.settledMg !== null ? C.formatGrams(c.settledMg) + ' fine ' + metalName : '—';
 
       // Update errors
       ['creditor', 'txnAt', 'amount', 'rate', 'mode', 'adjKaccha', 'adjPurity'].forEach(function (k) {
@@ -476,14 +553,19 @@
 
       // Sticky Summary
       var leftAfter = st.creditorId ? c.creditorOutstanding - (c.settledMg != null ? c.settledMg : 0) : null;
-      root.querySelector('[data-rc-summary]').innerHTML =
-        UI.summaryRowHtml('Firm', esc(creditor ? creditor.businessName : '—')) +
-        UI.summaryRowHtml('Metal', UI.metalBadge(st.metal)) +
-        (st.method === 'MONETARY'
-          ? UI.summaryRowHtml('Money paid', c.amountP.ok ? esc(C.formatINR(c.amountP.value)) : '—', { vClass: 'c-paid' })
-          : UI.summaryRowHtml('Metal given', c.kacchaP.ok && c.purityP.ok ? esc(C.formatGrams(c.kacchaP.value) + ' @ ' + C.formatPurity(c.purityP.value)) : '—')) +
-        UI.summaryRowHtml('Settled', c.settledMg !== null ? esc(C.formatGrams(c.settledMg)) : '—', { vClass: 'c-paid', className: 'total' }) +
-        UI.summaryRowHtml('Still owed (' + esc(metalName) + ')', leftAfter !== null ? esc(C.formatGrams(leftAfter)) : '—', { vClass: 'c-outstanding' });
+      root.querySelector('[data-rc-summary]').innerHTML = c.depositOnly
+        ? UI.summaryRowHtml('Firm', esc(creditor ? creditor.businessName : '—')) +
+          UI.summaryRowHtml('Cash given', c.amountP.ok ? esc(C.formatINR(c.amountP.value)) : '—', { vClass: 'c-paid', className: 'total' }) +
+          UI.summaryRowHtml('Cash deposit after this', creditor && c.amountP.ok ? esc(C.formatINR(c.depBal + c.amountP.value)) : '—') +
+          UI.summaryRowHtml('Rate cut', 'Later')
+        : UI.summaryRowHtml('Firm', esc(creditor ? creditor.businessName : '—')) +
+          UI.summaryRowHtml('Metal', UI.metalBadge(st.metal)) +
+          (st.method === 'MONETARY'
+            ? UI.summaryRowHtml(c.useDep ? 'From cash deposit' : 'Money paid', c.amountP.ok ? esc(C.formatINR(c.amountP.value)) : '—', { vClass: 'c-paid' })
+            : UI.summaryRowHtml('Metal given', c.kacchaP.ok && c.purityP.ok ? esc(C.formatGrams(c.kacchaP.value) + ' @ ' + C.formatPurity(c.purityP.value)) : '—')) +
+          UI.summaryRowHtml('Settled', c.settledMg !== null ? esc(C.formatGrams(c.settledMg)) : '—', { vClass: 'c-paid', className: 'total' }) +
+          UI.summaryRowHtml('Still owed (' + esc(metalName) + ')', leftAfter !== null ? esc(C.formatGrams(leftAfter)) : '—', { vClass: 'c-outstanding' }) +
+          (c.useDep ? UI.summaryRowHtml('Cash deposit left', esc(C.formatINR(c.depBal - (c.amountP.ok ? c.amountP.value : 0)))) : '');
     }
 
     // Bind Step 1, Step 2 toggle, Date, Ref, Remarks, Submit
@@ -525,12 +607,57 @@
       var c = computeState();
       updateDynamic(true);
       var firstErr = Object.values(c.errors)[0];
-      if (firstErr || c.settledMg === null) {
+      if (firstErr || (c.settledMg === null && !c.depositOnly)) {
         UI.toast('error', firstErr || 'Check the form fields');
         return;
       }
 
       var creditor = creditors.find(function (x) { return x.id === st.creditorId; });
+
+      function resetForm() {
+        st.amount = ''; st.rate = ''; st.reference = ''; st.adjKaccha = ''; st.adjPurity = ''; st.remarks = '';
+        st.selected = []; st.fromTotal = false; st.alloc = {}; st.manual = false; st.touched = false;
+        st.txnAt = C.localNowInput();
+        st.key = C.newIdempotencyKey();
+        root.querySelector('[data-rc-txnat]').value = st.txnAt;
+        root.querySelector('[data-rc-ref]').value = '';
+        root.querySelector('[data-rc-remarks]').value = '';
+        renderPayFields();
+        renderEntriesList();
+        updateDynamic(true);
+      }
+
+      if (c.depositOnly) {
+        UI.openConfirmDialog({
+          title: 'Is this correct?',
+          confirmLabel: 'Yes, save',
+          body:
+            '<div class="summary">' +
+              UI.summaryRowHtml('Firm', esc(creditor ? creditor.businessName : '')) +
+              UI.summaryRowHtml('Date', esc(C.fmtDateTime(st.txnAt))) +
+              UI.summaryRowHtml('Cash given', esc(C.formatINR(c.amountP.value) + ' · ' + st.mode), { vClass: 'c-paid', className: 'total' }) +
+              UI.summaryRowHtml('Rate cut', 'Not now – later, from Rate Cutting') +
+              UI.summaryRowHtml('Cash deposit after this', esc(C.formatINR(c.depBal + c.amountP.value))) +
+            '</div>' +
+            '<div class="mt">' + UI.noticeHtml('info', 'Once saved it can\'t be edited. If it\'s wrong, open it from the firm\'s history and reverse it.') + '</div>',
+          onConfirm: function (dlg) {
+            try {
+              var d = S.createDeposit({
+                creditorId: st.creditorId, txnAt: st.txnAt, amount: st.amount, paymentMode: st.mode,
+                reference: st.reference, remarks: st.remarks, idempotencyKey: st.key,
+              });
+              dlg.close();
+              UI.toast('success', d.code + ' saved · ' + C.formatINR(d.amountPaise) + ' cash deposit');
+              resetForm();
+              UI.openDepositDetailModal(d.id);
+            } catch (err) {
+              dlg.close();
+              UI.toast('error', err.message);
+            }
+          },
+        });
+        return;
+      }
       var metalName = C.metalLabel(st.metal).toLowerCase();
       var leftAfter = st.creditorId ? c.creditorOutstanding - c.settledMg : null;
 
@@ -539,7 +666,9 @@
           UI.summaryRowHtml('Firm', esc(creditor ? creditor.businessName : '')) +
           UI.summaryRowHtml('Date', esc(C.fmtDateTime(st.txnAt))) +
           (st.method === 'MONETARY'
-            ? UI.summaryRowHtml('Money paid', esc(C.formatINR(c.amountP.ok ? c.amountP.value : 0) + ' · ' + st.mode), { vClass: 'c-paid' }) +
+            ? (c.useDep
+              ? UI.summaryRowHtml('From cash deposit', esc(C.formatINR(c.amountP.ok ? c.amountP.value : 0)) + ' (paid earlier)', { vClass: 'c-paid' })
+              : UI.summaryRowHtml('Money paid', esc(C.formatINR(c.amountP.ok ? c.amountP.value : 0) + ' · ' + st.mode), { vClass: 'c-paid' })) +
               UI.summaryRowHtml('Rate', esc(C.formatRate(c.rateP.ok ? c.rateP.value : 0)))
             : UI.summaryRowHtml('Metal given', esc(C.formatGrams(c.kacchaP.ok ? c.kacchaP.value : 0) + ' @ ' + C.formatPurity(c.purityP.ok ? c.purityP.value : 0)))) +
           UI.summaryRowHtml('Fine ' + esc(metalName) + ' settled', esc(C.formatGrams(c.settledMg)), { className: 'total', vClass: 'c-paid' }) +
@@ -567,24 +696,16 @@
               idempotencyKey: st.key,
               allocations: c.used.map(function (a) { return { goodsReceivedId: a.e.id, fineWeight: C.gramsPlain(a.mg) }; }),
             }, st.method === 'MONETARY'
-              ? { amount: st.amount, rate: st.rate, paymentMode: st.mode, reference: st.reference }
+              ? (c.useDep
+                ? { amount: st.amount, rate: st.rate, fromDeposit: true, reference: st.reference }
+                : { amount: st.amount, rate: st.rate, paymentMode: st.mode, reference: st.reference })
               : { adjKacchaWeight: st.adjKaccha, adjPurity: st.adjPurity });
 
             var saved = S.createSettlement(payload);
             dlg.close();
             UI.toast('success', saved.code + ' saved · ' + C.formatGrams(saved.totalFineMg) + ' settled');
 
-            // Reset form
-            st.amount = ''; st.rate = ''; st.reference = ''; st.adjKaccha = ''; st.adjPurity = ''; st.remarks = '';
-            st.selected = []; st.fromTotal = false; st.alloc = {}; st.manual = false; st.touched = false;
-            st.txnAt = C.localNowInput();
-            st.key = C.newIdempotencyKey();
-            root.querySelector('[data-rc-txnat]').value = st.txnAt;
-            root.querySelector('[data-rc-ref]').value = '';
-            root.querySelector('[data-rc-remarks]').value = '';
-            renderPayFields();
-            renderEntriesList();
-            updateDynamic(true);
+            resetForm();
 
             var doneDlg = UI.openModal({
               title: esc(saved.code) + ' saved',
@@ -697,7 +818,38 @@
           '<button type="button" class="btn gold" data-st-new>' + icon('scissors', 15) + ' New rate cutting</button>',
       }) +
       '<div class="grid g4 mb" data-st-kpis></div>' +
-      '<div class="card" data-st-table></div>';
+      '<div class="card" data-st-table></div>' +
+      '<div data-st-deps></div>';
+
+    /** Cash deposits shown with the filters that make sense for money without a metal. */
+    function getDepRows() {
+      if (f.metal || f.method === 'METAL' || f.mode) return [];
+      return S.listDeposits({ creditorId: f.creditorId || undefined, from: f.from || undefined, to: f.to || undefined })
+        .filter(function (d) { return !f.status || d.status === f.status; });
+    }
+
+    function renderDeposits() {
+      var deps = getDepRows();
+      var box = root.querySelector('[data-st-deps]');
+      if (!deps.length) { box.innerHTML = ''; return; }
+      box.innerHTML = '<div class="card mt"><div class="card-head"><div><h3>Cash deposits</h3>' +
+        '<div class="sub">Money given before cutting the rate. Use it later in Rate Cutting → "Use cash deposit".</div></div></div>' +
+        '<div class="table-wrap"><table class="table"><thead><tr><th>ID</th><th>Date</th><th>Firm</th><th>Paid by</th><th class="num">Amount</th><th>Status</th></tr></thead><tbody>' +
+        deps.map(function (d) {
+          return '<tr class="clickable ' + (d.status === 'REVERSED' ? 'is-void' : '') + '" data-dep-id="' + d.id + '">' +
+            '<td class="mono"><span class="' + (d.status === 'REVERSED' ? 'strike' : '') + '">' + esc(d.code) + '</span></td>' +
+            '<td class="nowrap">' + esc(C.fmtDateTime(d.txnAt)) + '</td>' +
+            '<td>' + esc(d.creditorNickname) + '</td>' +
+            '<td>' + esc(d.paymentMode) + (d.reference ? '<div class="small muted">' + esc(d.reference) + '</div>' : '') + '</td>' +
+            '<td class="num c-paid">' + esc(C.formatINR(d.amountPaise)) + '</td>' +
+            '<td>' + (d.status === 'REVERSED' ? '<span class="badge outstanding">Reversed</span>' : '<span class="badge paid">Active</span>') + '</td>' +
+            '</tr>';
+        }).join('') +
+        '</tbody></table></div></div>';
+      box.querySelectorAll('[data-dep-id]').forEach(function (tr) {
+        tr.addEventListener('click', function () { UI.openDepositDetailModal(Number(tr.getAttribute('data-dep-id')), refresh); });
+      });
+    }
 
     var xlsxBtn = root.querySelector('[data-st-xlsx]');
     var pdfBtn = root.querySelector('[data-st-pdf]');
@@ -705,11 +857,14 @@
 
     function renderKpis(rows) {
       var act = rows.filter(function (s) { return s.status === 'ACTIVE'; });
-      var paid = act.reduce(function (s, x) { return s + (x.amountPaise || 0); }, 0);
+      var depAct = getDepRows().filter(function (d) { return d.status === 'ACTIVE'; });
+      // Money paid = direct rate-cut payments + cash deposits (rate cuts from a deposit are not new money).
+      var paid = act.reduce(function (s, x) { return s + (x.fromDeposit ? 0 : x.amountPaise || 0); }, 0) +
+        depAct.reduce(function (s, d) { return s + d.amountPaise; }, 0);
       var goldMg = act.filter(function (s) { return s.metal === 'GOLD'; }).reduce(function (s, x) { return s + x.totalFineMg; }, 0);
       var silverMg = act.filter(function (s) { return s.metal === 'SILVER'; }).reduce(function (s, x) { return s + x.totalFineMg; }, 0);
       root.querySelector('[data-st-kpis]').innerHTML =
-        UI.kpiHtml({ accent: 'paid', label: 'Payments made (filtered)', value: esc(C.formatINR(paid)), valueClass: 'c-paid', sub: act.filter(function (s) { return s.method === 'MONETARY'; }).length + ' monetary settlements' }) +
+        UI.kpiHtml({ accent: 'paid', label: 'Payments made (filtered)', value: esc(C.formatINR(paid)), valueClass: 'c-paid', sub: act.filter(function (s) { return s.method === 'MONETARY'; }).length + ' monetary settlements · ' + depAct.length + ' cash deposit' + (depAct.length === 1 ? '' : 's') }) +
         UI.kpiHtml({ accent: 'gold', label: 'Gold fine settled', value: esc(C.formatGrams(goldMg)) }) +
         UI.kpiHtml({ accent: 'silver', label: 'Silver fine settled', value: esc(C.formatGrams(silverMg)) }) +
         UI.kpiHtml({ accent: 'outstanding', label: 'Reversed', value: esc(rows.length - act.length), sub: 'Kept for audit, excluded from totals' });
@@ -722,11 +877,13 @@
       var rows = getRows();
       renderKpis(rows);
       dt.updateRows(rows, toolbarHtml());
+      renderDeposits();
     }
 
     var doExport = function (kind) {
       var rows = getRows();
-      var paid = rows.filter(function (s) { return s.status === 'ACTIVE'; }).reduce(function (s, x) { return s + (x.amountPaise || 0); }, 0);
+      var paid = rows.filter(function (s) { return s.status === 'ACTIVE'; }).reduce(function (s, x) { return s + (x.fromDeposit ? 0 : x.amountPaise || 0); }, 0) +
+        getDepRows().filter(function (d) { return d.status === 'ACTIVE'; }).reduce(function (s, d) { return s + d.amountPaise; }, 0);
       var cr = creditors.find(function (c) { return c.id === f.creditorId; });
       var spec = Object.assign({}, settlementExportSpec(rows, 'Payments and Settlements Register', [
         ['Creditor', cr ? cr.nickname : 'All'],
@@ -740,6 +897,7 @@
 
     var initRows = getRows();
     renderKpis(initRows);
+    renderDeposits();
 
     dt = UI.mountDataTable(root.querySelector('[data-st-table]'), {
       rows: initRows,
@@ -762,7 +920,7 @@
           key: 'method', header: 'Method', sort: function (s) { return s.method; },
           render: function (s) {
             return '<div>' +
-              (s.method === 'MONETARY' ? '<span class="badge paid">' + esc(s.paymentMode) + '</span>' : '<span class="badge info">Metal adj.</span>') +
+              (s.method === 'MONETARY' ? '<span class="badge paid">' + esc(s.fromDeposit ? 'From cash deposit' : s.paymentMode) + '</span>' : '<span class="badge info">Metal adj.</span>') +
               (s.status === 'REVERSED' ? ' <span class="badge outstanding" style="margin-left:4px">Reversed</span>' : '') +
               (s.reference ? '<div class="small muted">' + esc(s.reference) + '</div>' : '') +
               '</div>';
@@ -793,7 +951,7 @@
   }
 
   /* ==================== TRANSACTION LEDGER ==================== */
-  var CATS = ['GOODS_RECEIVED', 'OPENING', 'MONETARY', 'METAL', 'REVERSAL', 'VOID'];
+  var CATS = ['GOODS_RECEIVED', 'OPENING', 'TUNCH', 'MONETARY', 'DEPOSIT', 'METAL', 'REVERSAL', 'VOID'];
 
   function renderLedger(root, ctx) {
     var creditors = S.listCreditors();
@@ -924,14 +1082,19 @@
       };
       goods.forEach(function (gr) {
         var r = mRow(gr.txnAt);
-        if (gr.metal === 'GOLD') r.goldIn += gr.fineMg; else r.silverIn += gr.fineMg;
+        var fine = gr.fineMg || 0; // tunch-pending entries have no fine weight yet
+        if (gr.metal === 'GOLD') r.goldIn += fine; else r.silverIn += fine;
         r.valueIn += gr.valuePaise || 0;
       });
       sts.forEach(function (s) {
         var r = mRow(s.txnAt);
         if (s.metal === 'GOLD') r.goldOut += s.totalFineMg; else r.silverOut += s.totalFineMg;
-        r.paid += s.amountPaise || 0;
+        // Money used from a cash deposit was already counted when it was deposited.
+        if (!s.fromDeposit) r.paid += s.amountPaise || 0;
       });
+      if (!metal) {
+        S.listDeposits({ from: from || undefined, to: to || undefined, status: 'ACTIVE' }).forEach(function (d) { mRow(d.txnAt).paid += d.amountPaise; });
+      }
       var monthly = Object.values(mMap).sort(function (a, b) { return a.month < b.month ? 1 : -1; });
 
       root.innerHTML =

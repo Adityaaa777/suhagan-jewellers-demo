@@ -224,6 +224,25 @@ a:hover { text-decoration: underline; }
 .badge.outstanding { background: var(--outstanding-soft); color: var(--outstanding); border-color: #ebc3b9; }
 .badge.info { background: var(--info-soft); color: var(--info); border-color: #c9d6e8; }
 .badge.void { background: #eee; color: #777; border-color: #ddd; text-decoration: line-through; }
+.badge.pending { background: #fff4dc; color: #9a6500; border-color: #f0d79a; }
+.kaccha-line { margin-top: 4px; font-size: 13px; font-weight: 600; color: #9a6500; }
+
+/* Firm page: "Payable" box – few lines, big numbers */
+.payable-list { display: flex; flex-direction: column; }
+.payable-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 12px 18px; border-top: 1px solid var(--border); flex-wrap: wrap; }
+.payable-row:first-child { border-top: 0; }
+.payable-k { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.payable-k .small { font-weight: 400; }
+.payable-v { font-size: 24px; font-weight: 700; letter-spacing: -0.3px; font-variant-numeric: tabular-nums; text-align: right; }
+.payable-v .small { display: block; font-size: 12px; font-weight: 400; letter-spacing: 0; }
+
+/* Official logo (transparent PNG) */
+.brand.brand-logo { flex-direction: column; align-items: center; gap: 2px; padding: 2px 8px 18px; text-align: center; }
+.brand-img { display: block; width: 100%; max-width: 196px; height: auto; }
+.visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.segmented button { white-space: normal; }
+.rc-kind { display: flex; width: 100%; }
+.rc-kind button { flex: 1; min-height: 40px; line-height: 1.2; padding: 6px 8px; }
 
 /* ---------- Tables ---------- */
 .table-tools { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }

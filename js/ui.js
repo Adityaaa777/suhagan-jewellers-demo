@@ -349,7 +349,18 @@
     METAL: 'info',
     REVERSAL: 'outstanding',
     VOID: 'outstanding',
+    DEPOSIT: 'paid',
+    TUNCH: 'received',
   };
+
+  /* Ledger row helpers: cash deposits have no metal; a tunch-pending receipt has no fine change. */
+  function rowMetal(r) { return r.metal ? metalBadge(r.metal) : '<span class="badge paid">Cash</span>'; }
+  function fineDeltaText(r) { return r.fineDeltaMg === 0 ? '' : esc(C.signedGrams(r.fineDeltaMg)); }
+  function rowBalFine(r) { return r.metal ? esc(C.formatGrams(r.balanceMg)) : ''; }
+  function rowBalBook(r) { return r.metal ? esc(C.formatINR(r.balanceBookPaise)) : ''; }
+  function depositNote(r) {
+    return r.depositBalancePaise != null ? '<div class="small muted">Cash deposit left: ' + esc(C.formatINR(r.depositBalancePaise)) + '</div>' : '';
+  }
 
   function renderLedgerTableHtml(data, showCreditor) {
     var metals = ['GOLD', 'SILVER'].filter(function (m) {
@@ -389,20 +400,20 @@
         '<td><span class="badge ' + CAT_BADGE[r.category] + '">' + esc(C.CATEGORY_LABEL[r.category]) + '</span>' +
           (r.reversedByCode ? '<div class="small muted">reversed by ' + esc(r.reversedByCode) + '</div>' : '') + '</td>' +
         (showCreditor ? '<td>' + esc(r.creditorNickname) + '</td>' : '') +
-        '<td>' + metalBadge(r.metal) + '</td>' +
-        '<td style="min-width:200px"><div class="small">' + esc(r.description) + '</div>' +
+        '<td>' + rowMetal(r) + '</td>' +
+        '<td style="min-width:200px"><div class="small">' + esc(r.description) + '</div>' + depositNote(r) +
           (r.allocations.length > 0
             ? '<div class="small muted">' + r.allocations.map(function (a) { return esc(a.code) + ': ' + esc(C.formatGrams(Math.abs(a.fineMg))); }).join(' · ') + '</div>'
             : '') +
         '</td>' +
         '<td class="num">' + (r.kacchaMg !== null ? esc(C.formatGrams(r.kacchaMg)) : '') + '</td>' +
         '<td class="num">' + (r.purityE4 !== null ? esc(C.formatPurity(r.purityE4)) : '') + '</td>' +
-        '<td class="num ' + (r.fineDeltaMg > 0 ? 'c-received' : 'c-paid') + '" style="font-weight:600">' + esc(C.signedGrams(r.fineDeltaMg)) + '</td>' +
+        '<td class="num ' + (r.fineDeltaMg > 0 ? 'c-received' : 'c-paid') + '" style="font-weight:600">' + fineDeltaText(r) + '</td>' +
         '<td class="num">' + (r.ratePaise ? esc(C.formatRate(r.ratePaise)) : '') + '</td>' +
         '<td class="num c-received">' + (r.receivedValuePaise !== null ? esc(C.formatINR(r.receivedValuePaise)) : '') + '</td>' +
         '<td class="num c-paid">' + (r.paidPaise !== null ? esc(C.formatINR(r.paidPaise)) : '') + '</td>' +
-        '<td class="num" style="font-weight:600">' + esc(C.formatGrams(r.balanceMg)) + '</td>' +
-        '<td class="num c-outstanding">' + esc(C.formatINR(r.balanceBookPaise)) + '</td>' +
+        '<td class="num" style="font-weight:600">' + rowBalFine(r) + '</td>' +
+        '<td class="num c-outstanding">' + rowBalBook(r) + '</td>' +
         '</tr>';
     });
 
@@ -428,6 +439,7 @@
         var parts = tr.getAttribute('data-ledger-ref').split(':');
         var id = Number(parts[1]);
         if (parts[0] === 'GOODS_RECEIVED') openGRDetailModal(id, onChanged);
+        else if (parts[0] === 'DEPOSIT') openDepositDetailModal(id, onChanged);
         else openSettlementDetailModal(id, onChanged);
       });
     });
@@ -441,7 +453,7 @@
     ];
     if (showCreditor) cols.push({ header: 'Creditor', value: function (r) { return r.creditorNickname; } });
     cols.push(
-      { header: 'Metal', value: function (r) { return r.metal === 'GOLD' ? 'Gold' : 'Silver'; } },
+      { header: 'Metal', value: function (r) { return r.metal === 'GOLD' ? 'Gold' : r.metal === 'SILVER' ? 'Silver' : 'Cash'; } },
       {
         header: 'Details',
         value: function (r) {
@@ -457,8 +469,9 @@
       { header: 'Rate (₹/g)', value: function (r) { return E.rs(r.ratePaise); }, align: 'right' },
       { header: 'Goods value (₹)', value: function (r) { return E.rs(r.receivedValuePaise); }, align: 'right', width: 16 },
       { header: 'Paid (₹)', value: function (r) { return E.rs(r.paidPaise); }, align: 'right', width: 14 },
-      { header: 'Balance fine (g)', value: function (r) { return E.g(r.balanceMg); }, align: 'right', width: 16 },
-      { header: 'Balance book (₹)', value: function (r) { return E.rs(r.balanceBookPaise); }, align: 'right', width: 16 }
+      { header: 'Balance fine (g)', value: function (r) { return r.metal ? E.g(r.balanceMg) : ''; }, align: 'right', width: 16 },
+      { header: 'Balance book (₹)', value: function (r) { return r.metal ? E.rs(r.balanceBookPaise) : ''; }, align: 'right', width: 16 },
+      { header: 'Cash deposit left (₹)', value: function (r) { return r.depositBalancePaise != null ? E.rs(r.depositBalancePaise) : ''; }, align: 'right', width: 18 }
     );
     var closing = ['GOLD', 'SILVER'].map(function (m) {
       return (m === 'GOLD' ? 'Gold' : 'Silver') + ' ' + C.formatGrams(data.closing[m].mg) + ' / ' + C.formatINR(data.closing[m].bookPaise);
@@ -595,12 +608,16 @@
         '</dl></div>' +
         '<div class="summary">' +
           summaryRowHtml('Kaccha weight', esc(C.formatGrams(gr.kacchaMg))) +
-          summaryRowHtml('Tunch', esc(C.formatPurity(gr.purityE4))) +
-          summaryRowHtml('Fine weight', esc(C.formatGrams(gr.fineMg)), { vClass: 'c-received' }) +
+          summaryRowHtml('Tunch', gr.purityE4 !== null
+            ? esc(C.formatPurity(gr.purityE4)) + (gr.tunchAt ? ' <span class="small muted">· added ' + esc(C.fmtDateTime(gr.tunchAt)) + '</span>' : '')
+            : '<span class="badge pending">Pending</span>') +
+          summaryRowHtml('Fine weight', gr.fineMg !== null ? esc(C.formatGrams(gr.fineMg)) : 'After tunch', { vClass: 'c-received' }) +
           summaryRowHtml('Rate at receipt', gr.ratePaise ? esc(C.formatRate(gr.ratePaise)) : 'Not recorded') +
           summaryRowHtml('Goods value', gr.valuePaise !== null ? esc(C.formatINR(gr.valuePaise)) : '—') +
           summaryRowHtml('Settled fine weight', esc(C.formatGrams(gr.settledMg)), { vClass: 'c-paid' }) +
-          summaryRowHtml('Outstanding fine weight', esc(C.formatGrams(gr.outstandingMg)), { vClass: 'c-outstanding', className: 'total' }) +
+          (gr.tunchPending
+            ? summaryRowHtml('Payable (kaccha)', esc(C.formatGrams(gr.kacchaMg)), { vClass: 'c-outstanding', className: 'total' })
+            : summaryRowHtml('Outstanding fine weight', esc(C.formatGrams(gr.outstandingMg)), { vClass: 'c-outstanding', className: 'total' })) +
           (gr.outstandingValuePaise !== null ? summaryRowHtml('Outstanding at receipt rate', esc(C.formatINR(gr.outstandingValuePaise)), { vClass: 'c-outstanding' }) : '') +
         '</div></div>';
 
@@ -622,7 +639,12 @@
       html += '<div class="hint" style="margin-top:6px">Reversed settlements remain listed for traceability but no longer reduce the outstanding balance.</div></div>';
 
       if (gr.status === 'ACTIVE') {
+        if (gr.tunchPending) {
+          html += noticeHtml('warn', 'Tunch not added yet. This ' + esc(C.formatGrams(gr.kacchaMg)) +
+            ' is counted as <strong>kaccha payable</strong>. Add the tunch to turn it into fine weight; rate can be cut only after that.');
+        }
         html += '<div class="row" style="justify-content:flex-end">' +
+          (gr.tunchPending ? '<button type="button" class="btn sm gold" data-gr-tunch>' + icon('calculator', 14) + ' Add tunch</button>' : '') +
           '<button type="button" class="btn sm" data-gr-edit>' + icon('pencil', 14) + ' Edit notes</button>' +
           '<button type="button" class="btn sm danger" data-gr-void ' + (gr.settledMg > 0 ? 'disabled title="Reverse the settlements against this entry first"' : '') + '>' + icon('rotateCcw', 14) + ' Void entry</button>' +
           '</div>';
@@ -635,6 +657,16 @@
 
       var lnk = m.body.querySelector('[data-gr-link]');
       if (lnk) lnk.addEventListener('click', function () { m.close(); });
+
+      var tunchBtn = m.body.querySelector('[data-gr-tunch]');
+      if (tunchBtn) {
+        tunchBtn.addEventListener('click', function () {
+          openAddTunchDialog(gr, function () {
+            renderContent();
+            if (onChanged) onChanged();
+          });
+        });
+      }
 
       var editBtn = m.body.querySelector('[data-gr-edit]');
       if (editBtn) {
@@ -656,7 +688,8 @@
             description: noticeHtml(
               'warn',
               'The original entry stays in the ledger, marked void, and a reversal record is added. Its ' +
-                esc(C.formatGrams(gr.fineMg)) + ' fine weight will no longer be payable. This cannot be undone.'
+                (gr.fineMg !== null ? esc(C.formatGrams(gr.fineMg)) + ' fine weight' : esc(C.formatGrams(gr.kacchaMg)) + ' kaccha weight') +
+                ' will no longer be payable. This cannot be undone.'
             ),
             onSubmit: function (reason, txnAt, dlg) {
               S.voidGR(gr.id, { reason: reason, txnAt: txnAt });
@@ -670,6 +703,104 @@
       }
     }
 
+    renderContent();
+    return m;
+  }
+
+  /** Add the tunch to an entry saved without it (once). Kaccha then becomes fine weight. */
+  function openAddTunchDialog(gr, onSaved) {
+    var body =
+      '<div class="stack">' +
+        '<div class="form-grid">' +
+          fieldHtml({ label: 'Tunch', required: true, control: '<div class="input-wrap suffix"><input class="input num" data-tn-purity inputmode="decimal" autocomplete="off" placeholder="e.g. 91.67" /><span class="input-affix">%</span></div>' }) +
+          fieldHtml({ label: 'Date', required: true, control: '<input type="datetime-local" class="input" data-tn-date value="' + esc(C.localNowInput()) + '" min="' + esc(gr.txnAt) + '" />' }) +
+        '</div>' +
+        '<span class="error-text" data-tn-err style="display:none"></span>' +
+        '<div class="summary">' +
+          summaryRowHtml('Kaccha weight', esc(C.formatGrams(gr.kacchaMg))) +
+          summaryRowHtml('× Tunch', '<span data-tn-p>—</span>') +
+          summaryRowHtml('= Fine weight', '<span data-tn-f>—</span>', { vClass: 'c-received', className: 'total' }) +
+        '</div>' +
+        noticeHtml('info', 'Is this correct? The tunch can be added only once. After saving, the ' + esc(C.formatGrams(gr.kacchaMg)) + ' kaccha moves to fine payable.') +
+      '</div>';
+    var m = openConfirmDialog({
+      title: 'Add tunch · ' + gr.code,
+      confirmLabel: 'Yes, save tunch',
+      disabled: true,
+      body: body,
+      onConfirm: function (dlg) {
+        try {
+          var after = S.addTunch(gr.id, { purity: dlg.overlay.querySelector('[data-tn-purity]').value, txnAt: dlg.overlay.querySelector('[data-tn-date]').value });
+          toast('success', gr.code + ': ' + C.formatGrams(after.fineMg) + ' fine added');
+          dlg.close();
+          if (onSaved) onSaved();
+        } catch (err) {
+          toast('error', err.message);
+        }
+      },
+    });
+    var pEl = m.overlay.querySelector('[data-tn-purity]');
+    var dEl = m.overlay.querySelector('[data-tn-date]');
+    var errEl = m.overlay.querySelector('[data-tn-err]');
+    var okBtn = m.overlay.querySelector('[data-confirm-ok]');
+    function sync() {
+      var p = C.parsePurity(pEl.value, 'Tunch');
+      var fine = p.ok ? C.fineFromKaccha(gr.kacchaMg, p.value, gr.rounding) : null;
+      m.overlay.querySelector('[data-tn-p]').textContent = p.ok ? C.formatPurity(p.value) : '—';
+      m.overlay.querySelector('[data-tn-f]').textContent = fine !== null ? C.formatGrams(fine) : '—';
+      var msg = pEl.value.trim() && !p.ok ? p.error : dEl.value < gr.txnAt ? 'Cannot be before the goods were received' : '';
+      errEl.textContent = msg;
+      errEl.style.display = msg ? 'block' : 'none';
+      okBtn.disabled = !p.ok || !fine || !dEl.value || dEl.value < gr.txnAt;
+    }
+    pEl.addEventListener('input', sync);
+    dEl.addEventListener('input', sync);
+    setTimeout(function () { pEl.focus(); }, 20);
+  }
+
+  function openDepositDetailModal(id, onChanged) {
+    var m = openModal({ title: 'Cash deposit', body: '', footer: ' ' });
+    function renderContent() {
+      var d = S.getDeposit(id);
+      m.overlay.querySelector('.modal-head h2').textContent = d.code + ' · Cash deposit';
+      var html = '<div class="stack">';
+      if (d.status === 'REVERSED' && d.reversal) {
+        html += noticeHtml('err', 'Reversed by ' + esc(d.reversal.code) + ' on ' + esc(C.fmtDateTime(d.reversal.txnAt)) + ' — ' + esc(d.reversal.reason) + '.');
+      }
+      html += '<dl class="dl">' +
+        '<dt>Firm</dt><dd><a href="#/creditors/' + d.creditorId + '" data-cd-link>' + esc(d.creditorNickname) + '</a> <span class="muted">· ' + esc(d.creditorName) + '</span></dd>' +
+        '<dt>Date</dt><dd>' + esc(C.fmtDateTime(d.txnAt)) + '</dd>' +
+        '<dt>Amount</dt><dd><strong class="c-paid">' + esc(C.formatINR(d.amountPaise)) + '</strong></dd>' +
+        '<dt>Paid by</dt><dd>' + esc(d.paymentMode) + '</dd>' +
+        '<dt>Reference</dt><dd>' + (d.reference ? esc(d.reference) : '—') + '</dd>' +
+        '<dt>Note</dt><dd>' + (d.remarks ? esc(d.remarks) : '—') + '</dd>' +
+        '</dl>' +
+        '<div class="hint">Money paid now, rate not cut yet. Use it later in Rate Cutting → Money → "Use cash deposit".</div></div>';
+      m.body.innerHTML = html;
+      var lnk = m.body.querySelector('[data-cd-link]');
+      if (lnk) lnk.addEventListener('click', function () { m.close(); });
+      if (d.status === 'ACTIVE') {
+        m.footer.style.display = 'flex';
+        m.footer.innerHTML = '<button type="button" class="btn danger" data-cd-reverse>' + icon('rotateCcw', 14) + ' Reverse deposit</button>';
+        m.footer.querySelector('[data-cd-reverse]').addEventListener('click', function () {
+          openReasonDialog({
+            title: 'Reverse ' + d.code + '?',
+            confirmLabel: 'Reverse deposit',
+            minDate: d.txnAt,
+            description: noticeHtml('warn', 'The ' + esc(C.formatINR(d.amountPaise)) + ' deposit will no longer count as paid. Only unused deposit can be reversed. This cannot be undone.'),
+            onSubmit: function (reason, txnAt, dlg) {
+              S.reverseDeposit(d.id, { reason: reason, txnAt: txnAt });
+              toast('success', d.code + ' reversed');
+              dlg.close();
+              renderContent();
+              if (onChanged) onChanged();
+            },
+          });
+        });
+      } else {
+        m.footer.style.display = 'none';
+      }
+    }
     renderContent();
     return m;
   }
@@ -692,14 +823,14 @@
       '<dt>Metal</dt><dd>' + metalBadge(st.metal) + '</dd>' +
       '<dt>Method</dt><dd>' + (monetary ? '<span class="badge paid">Monetary payment</span>' : '<span class="badge info">Metal adjustment</span>') + '</dd>' +
       '<dt>Date</dt><dd>' + esc(C.fmtDateTime(st.txnAt)) + '</dd>' +
-      (monetary ? '<dt>Payment mode</dt><dd>' + esc(st.paymentMode) + '</dd><dt>Reference</dt><dd>' + (st.reference ? esc(st.reference) : '—') + '</dd>' : '') +
+      (monetary ? '<dt>Payment mode</dt><dd>' + (st.fromDeposit ? 'From cash deposit (paid earlier)' : esc(st.paymentMode)) + '</dd><dt>Reference</dt><dd>' + (st.reference ? esc(st.reference) : '—') + '</dd>' : '') +
       '<dt>Remarks</dt><dd>' + (st.remarks ? esc(st.remarks) : '—') + '</dd>' +
       '</dl><div class="summary">';
 
     if (monetary) {
       var diff = st.amountPaise - book;
       html +=
-        summaryRowHtml('Amount paid', esc(C.formatINR(st.amountPaise)), { vClass: 'c-paid' }) +
+        summaryRowHtml(st.fromDeposit ? 'Amount used from deposit' : 'Amount paid', esc(C.formatINR(st.amountPaise)), { vClass: 'c-paid' }) +
         summaryRowHtml('Applied rate (fixed)', esc(C.formatRate(st.ratePaise))) +
         summaryRowHtml('Fine settled <span class="formula">= amount ÷ rate</span>', esc(C.formatGrams(st.totalFineMg)), { className: 'total' }) +
         (allBooked ? summaryRowHtml('Book value at receipt rates', esc(C.formatINR(book))) : '') +
@@ -759,7 +890,11 @@
               'warn',
               'A reversal record is added and ' + esc(C.formatGrams(st.totalFineMg)) + ' of ' + esc(C.metalLabel(st.metal).toLowerCase()) +
                 ' fine weight is restored to the allocated entries' +
-                (st.method === 'MONETARY' ? '; the ' + esc(C.formatINR(st.amountPaise)) + ' payment will no longer count as paid' : '') +
+                (st.method === 'MONETARY'
+                  ? (st.fromDeposit
+                    ? '; the ' + esc(C.formatINR(st.amountPaise)) + " goes back to the firm's cash deposit"
+                    : '; the ' + esc(C.formatINR(st.amountPaise)) + ' payment will no longer count as paid')
+                  : '') +
                 '. The original record stays in the ledger. This cannot be undone.'
             ),
             onSubmit: function (reason, txnAt, dlg) {
@@ -877,6 +1012,8 @@
     settlementViewHtml: settlementViewHtml,
     openGRDetailModal: openGRDetailModal,
     openSettlementDetailModal: openSettlementDetailModal,
+    openDepositDetailModal: openDepositDetailModal,
+    openAddTunchDialog: openAddTunchDialog,
     renderPaidBarChart: renderPaidBarChart,
   };
 })(window);
